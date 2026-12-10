@@ -554,7 +554,7 @@ PAGE = """
 
             <p>發起人：{{ current_member_name }}（目前登入帳號）</p>
 
-            <fieldset>
+            <fieldset class="participant-options">
                 <legend>參加組員（至少選一位）</legend>
                 {% for member in active_members %}
                     <label>
@@ -565,19 +565,21 @@ PAGE = """
                 {% endfor %}
             </fieldset>
 
-            {% for slot_number in meeting_slot_numbers %}
-                <fieldset>
-                    <legend>候選時段 {{ slot_number }}</legend>
-                    <label>開始
-                        <input type="datetime-local" name="slot_start"
+            <div class="slot-grid">
+                {% for slot_number in meeting_slot_numbers %}
+                    <fieldset>
+                        <legend>候選時段 {{ slot_number }}</legend>
+                        <label>開始
+                            <input type="datetime-local" name="slot_start"
+                                   {% if slot_number <= 3 %}required{% endif %}>
+                        </label>
+                        <label>結束
+                            <input type="datetime-local" name="slot_end"
                                {% if slot_number <= 3 %}required{% endif %}>
-                    </label>
-                    <label>結束
-                        <input type="datetime-local" name="slot_end"
-                               {% if slot_number <= 3 %}required{% endif %}>
-                    </label>
-                </fieldset>
-            {% endfor %}
+                        </label>
+                    </fieldset>
+                {% endfor %}
+            </div>
 
             <button type="submit">建立約時間</button>
         </form>
@@ -832,7 +834,12 @@ TASK_LIST_TEMPLATE = """
                 <dt>截止日</dt>
                 <dd>{{ task.due_date }}</dd>
             </dl>
-            <span class="task-status">狀態：{{ task.status }}</span>
+            <span class="task-status task-status--{{ {
+                '待認領': 'pending',
+                '進行中': 'active',
+                '待確認': 'review',
+                '已完成': 'done'
+            }[task.status] }}">狀態：{{ task.status }}</span>
 
             {% if task.status == '待認領' and not task.owner_id %}
                 <form method="post" class="task-action-form"
@@ -920,19 +927,71 @@ PROJECT_LAYOUT = """
     <title>{{ project_name }}｜{{ page_title }}｜小組接力</title>
     <style>
         * { box-sizing: border-box; }
+        :root {
+            --color-bg: #f7f8f5;
+            --color-surface: #ffffff;
+            --color-text: #18231b;
+            --color-muted: #526157;
+            --color-border: #aeb8b1;
+            --color-primary: #23643b;
+            --color-primary-hover: #174927;
+            --color-focus: #0b65c2;
+            --radius-sm: 8px;
+            --radius-md: 12px;
+            --radius-pill: 999px;
+            --shadow-card: 0 2px 10px rgb(24 35 27 / 8%);
+        }
         body {
-            max-width: 1080px;
+            max-width: 1280px;
             margin: 0 auto;
-            padding: 16px;
+            padding: clamp(12px, 2vw, 24px);
+            color: var(--color-text);
+            background: var(--color-bg);
+            font-size: clamp(16px, 1.1vw, 18px);
             line-height: 1.5;
         }
-        a, p, dd, label { overflow-wrap: anywhere; }
-        input, select, textarea, button { max-width: 100%; font: inherit; }
+        h1 { font-size: clamp(1.75rem, 4vw, 2.35rem); }
+        h2 { font-size: clamp(1.35rem, 3vw, 1.75rem); }
+        h3 { font-size: clamp(1.15rem, 2vw, 1.35rem); }
+        h1, h2, h3, p, dd, li, a, label {
+            overflow-wrap: anywhere;
+            word-break: normal;
+        }
+        a { color: var(--color-primary); }
+        input, select, textarea, button {
+            max-width: 100%;
+            font: inherit;
+        }
         input, select, textarea { width: 100%; }
-        input[type="checkbox"], input[type="radio"] { width: auto; }
+        input, select, textarea {
+            min-height: 44px;
+            padding: 8px 10px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            background: var(--color-surface);
+        }
+        input[type="checkbox"], input[type="radio"] {
+            width: 20px;
+            min-height: 20px;
+            accent-color: var(--color-primary);
+        }
         button, .project-nav a {
             min-height: 44px;
             padding: 8px 14px;
+            border-radius: var(--radius-sm);
+            touch-action: manipulation;
+        }
+        button {
+            border: 1px solid var(--color-primary);
+            color: #ffffff;
+            background: var(--color-primary);
+            cursor: pointer;
+        }
+        button:hover { background: var(--color-primary-hover); }
+        button:focus-visible, a:focus-visible, input:focus-visible,
+        select:focus-visible, textarea:focus-visible {
+            outline: 3px solid var(--color-focus);
+            outline-offset: 2px;
         }
         .project-header {
             display: flex;
@@ -942,6 +1001,7 @@ PROJECT_LAYOUT = """
             gap: 12px;
         }
         .project-header h1, .project-header p { margin: 0; }
+        .project-header h1 { min-width: 0; }
         .project-layout {
             display: grid;
             grid-template-columns: minmax(180px, 220px) minmax(0, 1fr);
@@ -957,16 +1017,27 @@ PROJECT_LAYOUT = """
         .project-nav a {
             display: inline-flex;
             align-items: center;
-            border: 1px solid #777;
-            border-radius: 6px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            color: var(--color-text);
+            background: var(--color-surface);
             text-decoration: none;
         }
         .project-nav a[aria-current="page"] {
             font-weight: 700;
             border-width: 2px;
+            border-color: var(--color-primary);
+            color: var(--color-primary);
         }
         .project-content { min-width: 0; }
-        .page-section { margin-top: 28px; scroll-margin-top: 12px; }
+        .project-content > section {
+            padding: clamp(16px, 2vw, 24px);
+            border: 1px solid #d8ded9;
+            border-radius: var(--radius-md);
+            background: var(--color-surface);
+            box-shadow: var(--shadow-card);
+        }
+        .page-section { margin-top: 20px; scroll-margin-top: 12px; }
         .filter-form, .publish-form, .task-action-form {
             display: flex;
             flex-wrap: wrap;
@@ -994,8 +1065,10 @@ PROJECT_LAYOUT = """
         .task-card {
             min-width: 0;
             padding: 16px;
-            border: 1px solid #aaa;
-            border-radius: 8px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-md);
+            background: var(--color-surface);
+            box-shadow: var(--shadow-card);
         }
         .task-card h3 { margin-top: 0; overflow-wrap: anywhere; }
         .task-details {
@@ -1009,19 +1082,25 @@ PROJECT_LAYOUT = """
             display: inline-block;
             margin: 10px 0;
             padding: 2px 10px;
-            border: 1px solid #777;
-            border-radius: 999px;
+            border: 1px solid currentColor;
+            border-radius: var(--radius-pill);
+            font-weight: 700;
         }
+        .task-status--pending { color: #6b4a00; background: #fff4c7; }
+        .task-status--active { color: #15508c; background: #dceeff; }
+        .task-status--review { color: #6a3a7a; background: #f2e3f8; }
+        .task-status--done { color: #174927; background: #dff3e5; }
         .progress-track {
             width: 100%;
             height: 16px;
             overflow: hidden;
-            border: 1px solid #777;
-            border-radius: 999px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-pill);
+            background: #e7ebe8;
         }
         .progress-bar {
             height: 100%;
-            background: #2f6f43;
+            background: var(--color-primary);
         }
         .calendar-table { border-collapse: collapse; width: 100%; }
         .calendar-table th, .calendar-table td {
@@ -1033,12 +1112,66 @@ PROJECT_LAYOUT = """
         .calendar-table td ul { margin: 0.3rem 0 0; padding-left: 1rem; }
         .meeting-card {
             padding: 16px;
-            border: 1px solid #aaa;
-            border-radius: 8px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-md);
             margin-bottom: 16px;
         }
+        fieldset {
+            min-width: 0;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+        }
+        .participant-options, .slot-grid {
+            display: grid;
+            gap: 12px;
+        }
+        .participant-options {
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+        }
+        .participant-options label {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-height: 44px;
+            padding: 8px;
+        }
+        .slot-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .calendar-mobile-list { display: none; }
+        .calendar-mobile-list article {
+            padding: 12px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            margin-top: 10px;
+        }
+        .month-nav {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .month-nav a {
+            display: inline-flex;
+            align-items: center;
+            min-height: 44px;
+            padding: 8px 12px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            text-decoration: none;
+        }
+        .calendar-filter {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            gap: 12px;
+            align-items: end;
+        }
+        .calendar-filter label { display: grid; gap: 4px; }
         @media (max-width: 700px) {
             body { padding: 12px; }
+            .project-header { align-items: stretch; }
+            .project-header form { width: 100%; }
+            .project-header button { width: 100%; }
             .project-layout { grid-template-columns: minmax(0, 1fr); }
             .project-nav {
                 position: static;
@@ -1051,7 +1184,31 @@ PROJECT_LAYOUT = """
             .publish-form p { flex-basis: 100%; }
             .filter-form button, .publish-form button,
             .task-action-form button { width: 100%; }
-            .calendar-table { display: block; overflow-x: auto; }
+            .slot-grid { grid-template-columns: minmax(0, 1fr); }
+            .calendar-table { display: none; }
+            .calendar-mobile-list { display: block; }
+            .calendar-filter { grid-template-columns: minmax(0, 1fr); }
+            .calendar-filter button { width: 100%; }
+            .month-nav { align-items: stretch; }
+            .month-nav a { justify-content: center; text-align: center; }
+        }
+        @media (min-width: 701px) and (max-width: 1024px) {
+            .project-layout { grid-template-columns: minmax(0, 1fr); }
+            .project-nav {
+                position: static;
+                grid-template-columns: repeat(4, minmax(0, 1fr));
+            }
+            .project-nav a { justify-content: center; text-align: center; }
+            .project-nav a:last-child { grid-column: 1 / -1; }
+            .task-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                scroll-behavior: auto !important;
+                transition: none !important;
+            }
         }
     </style>
 </head>
@@ -1476,7 +1633,7 @@ INVITATION_PAGE = """
 CALENDAR_PAGE = """
 <section>
     <h2>行事曆</h2>
-    <nav aria-label="月份切換">
+    <nav class="month-nav" aria-label="月份切換">
         <a href="{{ url_for('project_calendar', project_id=project_id,
                             month=previous_month, member_id=member_filter) }}">
             上個月
@@ -1488,7 +1645,8 @@ CALENDAR_PAGE = """
         </a>
     </nav>
 
-    <form method="get" action="{{ url_for('project_calendar', project_id=project_id) }}">
+    <form class="calendar-filter" method="get"
+          action="{{ url_for('project_calendar', project_id=project_id) }}">
         <input type="hidden" name="month" value="{{ month_value }}">
         {% if selected_day %}
             <input type="hidden" name="day" value="{{ selected_day.isoformat() }}">
@@ -1560,6 +1718,26 @@ CALENDAR_PAGE = """
             {% endfor %}
         </tbody>
     </table>
+
+    <div class="calendar-mobile-list" aria-label="本月行事曆項目">
+        {% for week in calendar_weeks %}
+            {% for calendar_date in week %}
+                {% if calendar_date %}
+                    {% set day_items = events_by_day.get(calendar_date.isoformat(), []) %}
+                    {% if day_items %}
+                        <article>
+                            <h3>{{ calendar_date.isoformat() }}</h3>
+                            <ul>
+                                {% for item in day_items %}
+                                    {{ show_item(item) }}
+                                {% endfor %}
+                            </ul>
+                        </article>
+                    {% endif %}
+                {% endif %}
+            {% endfor %}
+        {% endfor %}
+    </div>
 
     {% if selected_day %}
         <h2>{{ selected_day.isoformat() }} 的項目</h2>

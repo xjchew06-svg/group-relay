@@ -133,11 +133,15 @@ class AuthAccessTests(unittest.TestCase):
         self.assertIn("專案概覽", project_html)
         self.assertIn('role="progressbar"', project_html)
         self.assertIn("grid-template-columns: minmax(0, 1fr)", project_html)
+        self.assertIn("--color-primary", project_html)
+        self.assertIn(":focus-visible", project_html)
+        self.assertIn("min-height: 44px", project_html)
         task_page_path = f"{project_path}/tasks"
         task_page_html = alice.get(task_page_path).get_data(as_text=True)
         self.assertIn('id="task-list"', task_page_html)
         self.assertIn("window.setInterval(pollTasks, 5000)", task_page_html)
         self.assertIn("aria-current=\"page\"", task_page_html)
+        self.assertIn("task-status--pending", task_page_html)
         self.assertEqual(
             alice.get(f"{project_path}/meetings").status_code,
             200,
@@ -494,6 +498,7 @@ class AuthAccessTests(unittest.TestCase):
         )
         self.assertIn("aria-current=\"page\"", calendar_html)
         self.assertIn("Team meeting", calendar_html)
+        self.assertIn("calendar-mobile-list", calendar_html)
         self.assertEqual(
             alice.get(f"{project_path}/calendar.ics").status_code, 200
         )
