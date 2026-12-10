@@ -1,0 +1,2475 @@
+import calendar
+import hashlib
+import os
+import re
+import secrets
+from contextlib import closing
+from functools import wraps
+from pathlib import Path
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlsplit
+import click
+from flask import (
+    Flask,
+    Response,
+    abort,
+    flash,
+    jsonify,
+    redirect,
+    render_template_string,
+    request,
+    session,
+    url_for,
+)
+from flask_wtf.csrf import CSRFProtect
+from werkzeug.security import check_password_hash, generate_password_hash
+from database import (
+    IntegrityError,
+    connect_database,
+    database_info,
+    database_url_from_environment,
+    initialize_postgres,
+)
+
+app = Flask(__name__)
+secret_key = os.environ.get("SECRET_KEY")
+if not secret_key:
+    raise RuntimeError("請先設定 SECRET_KEY 環境變數再啟動 Flask。")
+app.config.update(
+    SECRET_KEY=secret_key,
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "").lower()
+    in ("1", "true", "yes"),
+)
+CSRFProtect(app)
+
+# 資料庫會建立在 app.py 旁邊。
+DB_PATH = Path(__file__).with_name("group_relay.db")
+DATABASE_URL = database_url_from_environment(os.environ)
+
+
+def connect_db():
+    return connect_database(DATABASE_URL, DB_PATH)
+
+
+def hash_invitation_token(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def get_project_membership(db, project_id, user_id):
+    return db.execute(
+        """
+        SELECT project_memberships.member_id, project_memberships.role,
+               members.name AS member_name
+        FROM project_memberships
+        JOIN members
+            ON members.id = project_memberships.member_id
+            AND members.project_id = project_memberships.project_id
+        WHERE project_memberships.project_id = ?
+            AND project_memberships.user_id = ?
+        """,
+        (project_id, user_id),
+    ).fetchone()
+
+
+def require_project_membership(db, project_id):
+    membership = get_project_membership(db, project_id, session["user_id"])
+    if membership is None:
+        abort(404)
+    return membership
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapped_view(*args, **kwargs):
+        if session.get("user_id") is None:
+            if request.method == "GET":
+                session["_next"] = request.full_path.rstrip("?")
+            return redirect(url_for("login"))
+        return view(*args, **kwargs)
+
+    return wrapped_view
+
+
+def redirect_after_login(next_url=""):
+    next_url = next_url or session.pop("_next", "")
+    if next_url.startswith("/") and not next_url.startswith("//"):
+        return redirect(next_url)
+    return redirect(url_for("my_projects"))
+
+
+def initialize_sqlite():
+    with closing(connect_db()) as db, db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS members (
+                id INTEGER PRIMARY KEY,
+                project_id INTEGER NOT NULL REFERENCES projects(id),
+                name TEXT NOT NULL,
+                group_name TEXT NOT NULL,
+                skills TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY,
+                project_id INTEGER NOT NULL REFERENCES projects(id),
+                title TEXT NOT NULL,
+                due_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT '待認領'
+            )
+        """)
+        # 第一次執行時，替現有任務表補上負責人欄位。
+        columns = {column[1] for column in db.execute("PRAGMA table_info(tasks)")}
+        if "owner_id" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN owner_id INTEGER REFERENCES members(id)")
+        if "submission_url" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN submission_url TEXT")
+        if "reviewer_id" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN reviewer_id INTEGER REFERENCES members(id)")
+        if "return_reason" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN return_reason TEXT")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS meetings (
+                id INTEGER PRIMARY KEY,
+                project_id INTEGER NOT NULL REFERENCES projects(id),
+                title TEXT NOT NULL,
+                organizer_id INTEGER NOT NULL REFERENCES members(id),
+                status TEXT NOT NULL DEFAULT '徵求回覆',
+                finalized_slot_id INTEGER
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS meeting_participants (
+                meeting_id INTEGER NOT NULL REFERENCES meetings(id),
+                member_id INTEGER NOT NULL REFERENCES members(id),
+                PRIMARY KEY (meeting_id, member_id)
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS meeting_slots (
+                id INTEGER PRIMARY KEY,
+                meeting_id INTEGER NOT NULL REFERENCES meetings(id),
+                starts_at TEXT NOT NULL,
+                ends_at TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS meeting_responses (
+                slot_id INTEGER NOT NULL REFERENCES meeting_slots(id),
+                member_id INTEGER NOT NULL REFERENCES members(id),
+                answer TEXT NOT NULL CHECK (answer IN ('可以', '勉強可以', '不行')),
+                PRIMARY KEY (slot_id, member_id)
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS project_memberships (
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+                PRIMARY KEY (project_id, user_id),
+                UNIQUE (project_id, member_id)
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS project_invitations (
+                id INTEGER PRIMARY KEY,
+                token_hash TEXT NOT NULL UNIQUE,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+                created_by INTEGER NOT NULL REFERENCES users(id),
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                accepted_by INTEGER REFERENCES users(id),
+                accepted_at TEXT,
+                revoked_at TEXT
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS project_memberships_user_idx
+            ON project_memberships(user_id, project_id)
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS project_invitations_project_idx
+            ON project_invitations(project_id, member_id, expires_at)
+        """)
+
+
+if DATABASE_URL is None:
+    initialize_sqlite()
+
+
+@app.cli.command("db-init")
+def db_init_command():
+    if DATABASE_URL is None:
+        raise click.ClickException("PostgreSQL 初始化需要設定 DATABASE_URL。")
+    initialize_postgres(DATABASE_URL, Path(__file__).with_name("schema_postgres.sql"))
+    click.echo("PostgreSQL Schema 已建立或確認完成。")
+
+
+@app.cli.command("db-check")
+def db_check_command():
+    info = database_info(DATABASE_URL, DB_PATH)
+    click.echo(f"後端：{info['backend']}")
+    click.echo(f"資料庫：{info['database']}")
+    click.echo(f"伺服器：{info['server']}")
+    click.echo(f"使用者：{info['user']}")
+    click.echo(f"版本：{info['version']}")
+
+PAGE = """
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>小組接力</title>
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            max-width: 1080px;
+            margin: 0 auto;
+            padding: 16px;
+            line-height: 1.5;
+        }
+
+        a,
+        p,
+        dd,
+        label {
+            overflow-wrap: anywhere;
+        }
+
+        input,
+        select,
+        textarea,
+        button {
+            max-width: 100%;
+            font: inherit;
+        }
+
+        input,
+        select,
+        textarea {
+            width: 100%;
+        }
+
+        input[type="checkbox"] {
+            width: auto;
+        }
+
+        input[type="radio"] {
+            width: auto;
+        }
+
+        button,
+        .project-nav a {
+            min-height: 44px;
+            padding: 8px 14px;
+        }
+
+        .project-header {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        .project-header h2,
+        .project-header p {
+            margin: 0;
+        }
+
+        .project-nav {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .project-nav a {
+            display: inline-flex;
+            align-items: center;
+            border: 1px solid #777;
+            border-radius: 6px;
+        }
+
+        .page-section {
+            margin-top: 28px;
+            scroll-margin-top: 12px;
+        }
+
+        .filter-form,
+        .publish-form,
+        .task-action-form {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: end;
+            gap: 12px;
+        }
+
+        .filter-form label,
+        .publish-form label,
+        .task-action-form label {
+            display: grid;
+            flex: 1 1 180px;
+            gap: 4px;
+            min-width: 0;
+        }
+
+        .publish-form p {
+            flex: 1 1 180px;
+            min-width: 0;
+            margin: 0;
+        }
+
+        .publish-form p label {
+            width: 100%;
+        }
+
+        .task-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+            gap: 14px;
+            padding: 0;
+        }
+
+        .task-card {
+            min-width: 0;
+            padding: 16px;
+            border: 1px solid #aaa;
+            border-radius: 8px;
+        }
+
+        .task-card h3 {
+            margin-top: 0;
+            overflow-wrap: anywhere;
+        }
+
+        .task-details {
+            display: grid;
+            grid-template-columns: max-content minmax(0, 1fr);
+            gap: 4px 10px;
+        }
+
+        .task-details dt {
+            font-weight: 600;
+        }
+
+        .task-details dd {
+            margin: 0;
+        }
+
+        .task-status {
+            display: inline-block;
+            margin: 10px 0;
+            padding: 2px 10px;
+            border: 1px solid #777;
+            border-radius: 999px;
+        }
+
+        @media (max-width: 600px) {
+            body {
+                padding: 12px;
+            }
+
+            .project-header {
+                align-items: stretch;
+            }
+
+            .project-nav a {
+                flex: 1 1 100px;
+                justify-content: center;
+                text-align: center;
+            }
+
+            .task-grid {
+                grid-template-columns: minmax(0, 1fr);
+            }
+
+            .filter-form,
+            .publish-form,
+            .task-action-form {
+                align-items: stretch;
+            }
+
+            .filter-form label,
+            .task-action-form label {
+                flex-basis: 100%;
+            }
+
+            .publish-form p {
+                flex-basis: 100%;
+            }
+
+            .filter-form button,
+            .publish-form button,
+            .task-action-form button {
+                width: 100%;
+            }
+        }
+    </style>
+</head>
+<body>
+    <h1>小組接力</h1>
+    {% if current_username %}
+        <form method="post" action="{{ url_for('logout') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit">登出 {{ current_username }}</button>
+        </form>
+    {% endif %}
+
+    {% if project_name %}
+        <header class="project-header">
+            <div>
+                <h2>{{ project_name }}</h2>
+                <p id="task-summary">
+                    共 {{ members|length }} 位成員｜
+                    <span id="task-completed-count">{{ completed_task_count }}</span>／{{ total_task_count }} 項已完成
+                </p>
+            </div>
+            <nav class="project-nav" aria-label="專案功能">
+                <a href="#tasks">任務清單</a>
+                <a href="#meetings">約時間</a>
+                <a href="{{ url_for('project_calendar',
+                                    project_id=project_id,
+                                    member_id=selected_member_id) }}">行事曆</a>
+                <a href="{{ url_for('my_projects') }}">我的專案</a>
+            </nav>
+        </header>
+
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for category, message in messages %}
+                    {% if category == 'invitation' %}
+                        <p role="status">邀請連結（請在 7 天內使用一次）：
+                            <a href="{{ message }}">{{ message }}</a>
+                        </p>
+                    {% else %}
+                        <p role="status">{{ message }}</p>
+                    {% endif %}
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+
+        <ul>
+        {% for member in members %}
+            <li>
+                {{ member.name }}｜{{ member.group or '無分組' }}
+                {% if member.skills %}｜擅長：{{ member.skills }}{% endif %}
+                {% if member.username %}｜帳號：{{ member.username }}{% endif %}
+                {% if is_project_owner and not member.username %}｜尚未加入{% endif %}
+            </li>
+        {% endfor %}
+        </ul>
+
+        {% if is_project_owner and unlinked_members %}
+            <section class="page-section">
+                <h2>邀請組員</h2>
+                <p>連結會在 7 天後失效，且只能使用一次。</p>
+                <form method="post"
+                      action="{{ url_for('create_project_invitation',
+                                         project_id=project_id) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <label>要邀請的組員名額
+                        <select name="member_id" required>
+                            <option value="">請選擇尚未加入的組員</option>
+                            {% for member in unlinked_members %}
+                                <option value="{{ member.id }}">{{ member.name }}</option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                    <button type="submit">產生邀請連結</button>
+                </form>
+            </section>
+        {% endif %}
+
+        <section id="tasks" class="page-section">
+        <h2>任務清單</h2>
+
+        <form method="get" class="filter-form">
+            <label for="task-member-filter">顯示</label>
+            <select id="task-member-filter" name="member_id">
+                <option value="" {% if selected_member_id is none %}selected{% endif %}>
+                    全部任務
+                </option>
+                {% for member in members %}
+                    <option value="{{ member.id }}"
+                            {% if selected_member_id == member.id %}selected{% endif %}>
+                        {{ member.name }} 的未完成任務
+                    </option>
+                {% endfor %}
+            </select>
+            <button type="submit">查看任務</button>
+        </form>
+
+        {% if task_error %}
+            <p role="alert">{{ task_error }}</p>
+        {% endif %}
+
+        <form method="post" class="publish-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <p><label>任務名稱
+                <input name="task_title" required maxlength="100"
+                       placeholder="例如：完成簡報初稿">
+            </label></p>
+
+            <p><label>交件期限
+                <input type="date" name="due_date" required>
+            </label></p>
+
+            <button type="submit">發布任務</button>
+        </form>
+
+        <div id="task-list" data-poll-url="{{ url_for('project_tasks', project_id=project_id) }}">
+            {{ task_list_html|safe }}
+        </div>
+        </section>
+
+        <section id="meetings" class="page-section">
+        <h2>約時間</h2>
+        <form method="post" action="{{ url_for('create_meeting', project_id=project_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <p><label>會議名稱
+                <input name="meeting_title" required maxlength="100">
+            </label></p>
+
+            <p>發起人：{{ current_member_name }}（目前登入帳號）</p>
+
+            <fieldset>
+                <legend>參加組員（至少選一位）</legend>
+                {% for member in active_members %}
+                    <label>
+                        <input type="checkbox" name="participant_ids"
+                               value="{{ member.id }}">
+                        {{ member.name }}
+                    </label>
+                {% endfor %}
+            </fieldset>
+
+            {% for slot_number in meeting_slot_numbers %}
+                <fieldset>
+                    <legend>候選時段 {{ slot_number }}</legend>
+                    <label>開始
+                        <input type="datetime-local" name="slot_start"
+                               {% if slot_number <= 3 %}required{% endif %}>
+                    </label>
+                    <label>結束
+                        <input type="datetime-local" name="slot_end"
+                               {% if slot_number <= 3 %}required{% endif %}>
+                    </label>
+                </fieldset>
+            {% endfor %}
+
+            <button type="submit">建立約時間</button>
+        </form>
+
+        {% if open_meetings %}
+            <h2>等待回覆的會議</h2>
+            {% for meeting in open_meetings %}
+                <section>
+                    <h3>{{ meeting.title }}</h3>
+                    <p>發起人：{{ meeting.organizer_name }}</p>
+                    <p>參加者：{{ meeting.participant_names|join('、') }}</p>
+
+                    {% for slot in meeting.slots %}
+                        <article>
+                            <h4>{{ slot.starts_display }} 至 {{ slot.ends_display }}</h4>
+                            {% if slot.unanimous %}
+                                <p>全員都選「可以」</p>
+                            {% elif slot.provisional %}
+                                <p>暫定</p>
+                            {% endif %}
+                            <p>
+                                可以 {{ slot.can_count }} 人｜
+                                勉強可以 {{ slot.maybe_count }} 人｜
+                                不行 {{ slot.no_count }} 人
+                            </p>
+                            <ul>
+                                {% for response in slot.responses %}
+                                    <li>{{ response.name }}：{{ response.answer }}</li>
+                                {% endfor %}
+                            </ul>
+                            {% if slot.missing_names %}
+                                <p>還需要等：{{ slot.missing_names|join('、') }}</p>
+                            {% endif %}
+                            {% if slot.unavailable_names %}
+                                <p>無法出席：{{ slot.unavailable_names|join('、') }}</p>
+                            {% endif %}
+
+                            {% if current_member_id in meeting.participant_ids %}
+                            <form method="post"
+                                  action="{{ url_for('respond_to_meeting_slot',
+                                                     meeting_id=meeting.id,
+                                                     slot_id=slot.id) }}">
+                                <input type="hidden" name="csrf_token"
+                                       value="{{ csrf_token() }}">
+                                <label>我的回覆
+                                    <select name="answer" required>
+                                        <option value="">請選擇</option>
+                                        <option value="可以">可以</option>
+                                        <option value="勉強可以">勉強可以</option>
+                                        <option value="不行">不行</option>
+                                    </select>
+                                </label>
+                                <button type="submit">儲存回覆</button>
+                            </form>
+                            {% else %}
+                                <p>只有受邀參加者可以回覆。</p>
+                            {% endif %}
+
+                            {% if slot.missing_names %}
+                                <p>還有人未回覆，這個時段暫不可定案。</p>
+                            {% else %}
+                                {% if current_member_id == meeting.organizer_id %}
+                                <form method="post"
+                                      action="{{ url_for('finalize_meeting',
+                                                         meeting_id=meeting.id) }}">
+                                    <input type="hidden" name="csrf_token"
+                                           value="{{ csrf_token() }}">
+                                    <input type="hidden" name="slot_id"
+                                           value="{{ slot.id }}">
+                                    <button type="submit">定案此時段</button>
+                                </form>
+                                {% endif %}
+                            {% endif %}
+                        </article>
+                    {% endfor %}
+                </section>
+            {% endfor %}
+        {% endif %}
+
+        <h2>已定案會議</h2>
+        {% if finalized_meetings %}
+            {% for meeting in finalized_meetings %}
+                <section>
+                    <h3>{{ meeting.title }}</h3>
+                    <p>時間：{{ meeting.final_slot.starts_display }}
+                       至 {{ meeting.final_slot.ends_display }}</p>
+                    <p>參加者：{{ meeting.participant_names|join('、') }}</p>
+                    {% if meeting.final_slot.unavailable_names %}
+                        <p>無法出席：{{ meeting.final_slot.unavailable_names|join('、') }}</p>
+                    {% else %}
+                        <p>全體參加者都沒有選「不行」。</p>
+                    {% endif %}
+                </section>
+            {% endfor %}
+        {% else %}
+            <p>目前沒有已定案會議。</p>
+        {% endif %}
+        </section>
+        <a href="{{ url_for('my_projects') }}">回到我的專案</a>
+    {% else %}
+        <h2>建立專案</h2>
+        <p><a href="{{ url_for('my_projects') }}">回到我的專案</a></p>
+        {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+
+        <form method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <p><label>專案名稱
+                <input name="project_name" required maxlength="80">
+            </label></p>
+
+            <p><label>組員人數
+                <input id="count" name="count" type="number"
+                       value="4" min="1" max="20" required>
+            </label></p>
+
+            <div id="members"></div>
+            <button type="submit">建立並進入專案</button>
+        </form>
+
+<script>
+    const count = document.querySelector("#count");
+    const members = document.querySelector("#members");
+
+    function updateMemberFields() {
+        if (!count.validity.valid) return;
+
+        const targetCount = Number(count.value);
+
+        // 人數減少時，只移除最後多出來的欄位。
+        while (members.children.length > targetCount) {
+            members.lastElementChild.remove();
+        }
+
+        // 人數增加時，保留已填的資料，補上新的欄位。
+        while (members.children.length < targetCount) {
+            const number = members.children.length + 1;
+            const fields = document.createElement("fieldset");
+
+            fields.innerHTML =
+                '<legend>成員 ' + number + '</legend>' +
+                '<p><label><input type="radio" name="owner_member_index" value="' +
+                (number - 1) + '" required> 這是我的組員資料</label></p>' +
+                '<p><label>姓名 <input name="member_name" required></label></p>' +
+                '<p><label>組別（選填） <input name="group"></label></p>' +
+                '<p><label>擅長項目（選填） <input name="skills"></label></p>';
+
+            members.appendChild(fields);
+        }
+    }
+
+    count.addEventListener("input", updateMemberFields);
+    updateMemberFields();
+</script>
+    {% endif %}
+<script>
+(() => {
+    const taskList = document.getElementById("task-list");
+    const taskCompletedCount = document.getElementById("task-completed-count");
+    const filter = document.getElementById("task-member-filter");
+    if (!taskList || !taskCompletedCount || !filter) {
+        return;
+    }
+
+    let pollTimer = null;
+    let requestInFlight = false;
+    let updatePending = false;
+
+    const hasActiveTaskForm = () =>
+        taskList.querySelector("form")?.contains(document.activeElement);
+
+    const pollTasks = async () => {
+        if (requestInFlight || document.hidden) {
+            return;
+        }
+
+        requestInFlight = true;
+        const query = filter.value
+            ? `?member_id=${encodeURIComponent(filter.value)}`
+            : "";
+
+        try {
+            const response = await fetch(`${taskList.dataset.pollUrl}${query}`, {
+                headers: {"Accept": "application/json"},
+            });
+            if (!response.ok) {
+                return;
+            }
+
+            const data = await response.json();
+            if (hasActiveTaskForm()) {
+                updatePending = true;
+                return;
+            }
+
+            taskList.innerHTML = data.task_list_html;
+            taskCompletedCount.textContent = data.completed_count;
+            updatePending = false;
+        } catch {
+            // 保留目前畫面，下一輪再試。
+        } finally {
+            requestInFlight = false;
+        }
+    };
+
+    const startPolling = () => {
+        if (pollTimer !== null || document.hidden) {
+            return;
+        }
+        pollTasks();
+        pollTimer = window.setInterval(pollTasks, 5000);
+    };
+
+    const stopPolling = () => {
+        if (pollTimer !== null) {
+            window.clearInterval(pollTimer);
+            pollTimer = null;
+        }
+    };
+
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+            stopPolling();
+            return;
+        }
+        startPolling();
+    });
+
+    taskList.addEventListener("focusout", () => {
+        window.setTimeout(() => {
+            if (updatePending && !hasActiveTaskForm()) {
+                pollTasks();
+            }
+        }, 0);
+    });
+
+    startPolling();
+})();
+</script>
+</body>
+</html>
+"""
+
+TASK_LIST_TEMPLATE = """
+{% if tasks %}
+    <div class="task-grid">
+    {% for task in tasks %}
+        <article class="task-card">
+            <h3>{{ task.title }}</h3>
+            <dl class="task-details">
+                <dt>負責人</dt>
+                <dd>{{ task.owner_name or '待認領' }}</dd>
+                <dt>截止日</dt>
+                <dd>{{ task.due_date }}</dd>
+            </dl>
+            <span class="task-status">狀態：{{ task.status }}</span>
+
+            {% if task.status == '待認領' and not task.owner_id %}
+                <form method="post" class="task-action-form"
+                      action="{{ url_for('claim_task', task_id=task.id) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <p>由目前登入的組員認領。</p>
+                    <button type="submit">認領任務</button>
+                </form>
+            {% elif task.status == '進行中' and task.owner_id %}
+                {% if task.return_reason %}
+                    <p>退回原因：{{ task.return_reason }}</p>
+                {% endif %}
+                {% if current_member_id == task.owner_id %}
+                <form method="post" class="task-action-form"
+                      action="{{ url_for('submit_task', task_id=task.id) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <label>交件連結
+                        <input type="url" name="submission_url"
+                               maxlength="2048" required>
+                    </label>
+                    <label>確認人
+                        <select name="reviewer_id" required>
+                            <option value="">請選擇確認人</option>
+                            {% for member in active_members %}
+                                {% if member.id != task.owner_id %}
+                                    <option value="{{ member.id }}">{{ member.name }}</option>
+                                {% endif %}
+                            {% endfor %}
+                        </select>
+                    </label>
+                    <button type="submit">送出交件</button>
+                </form>
+                {% else %}
+                    <p>只有負責人可以交件。</p>
+                {% endif %}
+            {% endif %}
+
+            {% if task.status in ('待確認', '已完成') %}
+                {% if task.submission_url %}
+                    <p>交件連結：
+                        <a href="{{ task.submission_url }}"
+                           target="_blank" rel="noopener noreferrer">
+                            {{ task.submission_url }}
+                        </a>
+                    </p>
+                {% endif %}
+                {% if task.reviewer_name %}
+                    <p>確認人：{{ task.reviewer_name }}</p>
+                {% endif %}
+            {% endif %}
+
+            {% if task.status == '待確認' %}
+                {% if current_member_id == task.reviewer_id %}
+                <form method="post" class="task-action-form"
+                      action="{{ url_for('review_task', task_id=task.id) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <label>退回原因（退回時必填）
+                        <textarea name="return_reason" maxlength="500"></textarea>
+                    </label>
+                    <button type="submit" name="decision" value="confirm">
+                        確認完成
+                    </button>
+                    <button type="submit" name="decision" value="return">
+                        退回修改
+                    </button>
+                </form>
+                {% else %}
+                    <p>等待指定確認人處理。</p>
+                {% endif %}
+            {% endif %}
+        </article>
+    {% endfor %}
+    </div>
+{% else %}
+    <p>目前還沒有任務。</p>
+{% endif %}
+"""
+
+AUTH_PAGE = """
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ title }}｜小組接力</title>
+</head>
+<body>
+    <h1>小組接力</h1>
+    <h2>{{ title }}</h2>
+    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+    <form method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <p><label>帳號
+            <input name="username" minlength="3" maxlength="32"
+                   autocomplete="username" required>
+        </label></p>
+        <p><label>密碼
+            <input type="password" name="password" minlength="12" maxlength="128"
+                   autocomplete="{{ 'new-password' if mode == 'register' else 'current-password' }}"
+                   required>
+        </label></p>
+        {% if mode == 'register' %}
+            <p>密碼至少 12 個字元。</p>
+        {% endif %}
+        <button type="submit">{{ title }}</button>
+    </form>
+    {% if mode == 'register' %}
+        <p>已有帳號？<a href="{{ url_for('login') }}">登入</a></p>
+    {% else %}
+        <p>還沒有帳號？<a href="{{ url_for('register') }}">註冊</a></p>
+    {% endif %}
+</body>
+</html>
+"""
+
+PROJECTS_PAGE = """
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>我的專案｜小組接力</title>
+</head>
+<body>
+    <h1>我的專案</h1>
+    <p>登入帳號：{{ username }}</p>
+    <form method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit">登出</button>
+    </form>
+    <p><a href="{{ url_for('create_project') }}">建立專案</a></p>
+    {% if projects %}
+        <ul>
+            {% for project in projects %}
+                <li>
+                    <a href="{{ url_for('project_page', project_id=project.id) }}">
+                        {{ project.name }}
+                    </a>
+                    ｜{{ project.member_name }}（
+                    {{ '專案建立者' if project.role == 'owner' else '組員' }}）
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p>目前沒有加入任何專案。</p>
+    {% endif %}
+</body>
+</html>
+"""
+
+INVITATION_PAGE = """
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>接受專案邀請｜小組接力</title>
+</head>
+<body>
+    <h1>接受專案邀請</h1>
+    <p>專案：{{ project_name }}</p>
+    <p>加入身分：{{ member_name }}</p>
+    <form method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit">以 {{ username }} 的帳號加入</button>
+    </form>
+    <p><a href="{{ url_for('my_projects') }}">取消並回到我的專案</a></p>
+</body>
+</html>
+"""
+
+CALENDAR_PAGE = """
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ project_name }}｜行事曆</title>
+    <style>
+        table { border-collapse: collapse; width: 100%; }
+        th, td { border: 1px solid #999; padding: 0.4rem; vertical-align: top; }
+        td { height: 7rem; width: 14.28%; }
+        td ul { margin: 0.3rem 0 0; padding-left: 1rem; }
+    </style>
+</head>
+<body>
+    <h1>{{ project_name }}｜行事曆</h1>
+    <p><a href="{{ url_for('project_page', project_id=project_id) }}">回到專案</a></p>
+    <p><a href="{{ url_for('my_projects') }}">我的專案</a></p>
+    <form method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit">登出</button>
+    </form>
+
+    <nav aria-label="月份切換">
+        <a href="{{ url_for('project_calendar', project_id=project_id,
+                            month=previous_month, member_id=member_filter) }}">
+            上個月
+        </a>
+        <strong>{{ month_label }}</strong>
+        <a href="{{ url_for('project_calendar', project_id=project_id,
+                            month=next_month, member_id=member_filter) }}">
+            下個月
+        </a>
+    </nav>
+
+    <form method="get" action="{{ url_for('project_calendar', project_id=project_id) }}">
+        <input type="hidden" name="month" value="{{ month_value }}">
+        {% if selected_day %}
+            <input type="hidden" name="day" value="{{ selected_day.isoformat() }}">
+        {% endif %}
+        <label for="calendar-member">查看範圍</label>
+        <select id="calendar-member" name="member_id">
+            <option value="" {% if selected_member_id is none %}selected{% endif %}>
+                全組
+            </option>
+            {% for member in members %}
+                <option value="{{ member.id }}"
+                        {% if selected_member_id == member.id %}selected{% endif %}>
+                    {{ member.name }}
+                </option>
+            {% endfor %}
+        </select>
+        <button type="submit">查看</button>
+    </form>
+    <p>
+        <a href="{{ url_for('export_calendar_ics',
+                            project_id=project_id,
+                            month=month_value,
+                            member_id=member_filter) }}">
+            匯出 .ics
+        </a>
+    </p>
+
+    {% macro show_item(item) %}
+        <li>
+            <strong>{{ item.label }}</strong>｜{{ item.title }}（{{ item.time_text }}）
+            {% if item.owner_name %}｜負責人：{{ item.owner_name }}{% endif %}
+            {% if item.status == '已完成' %}｜已完成{% endif %}
+        </li>
+    {% endmacro %}
+
+    <table>
+        <thead>
+            <tr>
+                <th scope="col">一</th><th scope="col">二</th><th scope="col">三</th>
+                <th scope="col">四</th><th scope="col">五</th><th scope="col">六</th>
+                <th scope="col">日</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for week in calendar_weeks %}
+                <tr>
+                    {% for calendar_date in week %}
+                        <td>
+                            {% if calendar_date %}
+                                <a href="{{ url_for('project_calendar',
+                                                    project_id=project_id,
+                                                    month=month_value,
+                                                    day=calendar_date.isoformat(),
+                                                    member_id=member_filter) }}">
+                                    {{ calendar_date.day }}
+                                </a>
+                                {% set day_items = events_by_day.get(calendar_date.isoformat(), []) %}
+                                {% if day_items %}
+                                    <ul>
+                                        {% for item in day_items %}
+                                            {{ show_item(item) }}
+                                        {% endfor %}
+                                    </ul>
+                                {% endif %}
+                            {% endif %}
+                        </td>
+                    {% endfor %}
+                </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    {% if selected_day %}
+        <h2>{{ selected_day.isoformat() }} 的項目</h2>
+        {% set selected_items = events_by_day.get(selected_day.isoformat(), []) %}
+        {% if selected_items %}
+            <ul>
+                {% for item in selected_items %}
+                    {{ show_item(item) }}
+                {% endfor %}
+            </ul>
+        {% else %}
+            <p>當天沒有行事曆項目。</p>
+        {% endif %}
+    {% endif %}
+</body>
+</html>
+"""
+
+
+def load_meeting_views(db, project_id):
+    meeting_rows = db.execute(
+        """
+        SELECT meetings.id, meetings.title, meetings.organizer_id,
+               meetings.status, meetings.finalized_slot_id,
+               members.name AS organizer_name
+        FROM meetings
+        JOIN members ON members.id = meetings.organizer_id
+        WHERE meetings.project_id = ?
+        ORDER BY meetings.id DESC
+        """,
+        (project_id,),
+    ).fetchall()
+
+    open_meetings = []
+    finalized_meetings = []
+    for meeting in meeting_rows:
+        participants = db.execute(
+            """
+            SELECT members.id, members.name
+            FROM meeting_participants
+            JOIN members ON members.id = meeting_participants.member_id
+            WHERE meeting_participants.meeting_id = ?
+            ORDER BY members.id
+            """,
+            (meeting["id"],),
+        ).fetchall()
+        slots = db.execute(
+            """
+            SELECT id, starts_at, ends_at
+            FROM meeting_slots
+            WHERE meeting_id = ?
+            """,
+            (meeting["id"],),
+        ).fetchall()
+
+        slot_views = []
+        for slot in slots:
+            response_rows = db.execute(
+                """
+                SELECT member_id, answer
+                FROM meeting_responses
+                WHERE slot_id = ?
+                """,
+                (slot["id"],),
+            ).fetchall()
+            answers = {row["member_id"]: row["answer"] for row in response_rows}
+            response_details = [
+                {
+                    "name": participant["name"],
+                    "answer": answers.get(participant["id"], "尚未回覆"),
+                }
+                for participant in participants
+            ]
+            missing_names = [
+                participant["name"]
+                for participant in participants
+                if participant["id"] not in answers
+            ]
+            unavailable_names = [
+                participant["name"]
+                for participant in participants
+                if answers.get(participant["id"]) == "不行"
+            ]
+            start = datetime.fromisoformat(slot["starts_at"])
+            end = datetime.fromisoformat(slot["ends_at"])
+            can_count = sum(answer == "可以" for answer in answers.values())
+            maybe_count = sum(answer == "勉強可以" for answer in answers.values())
+            no_count = sum(answer == "不行" for answer in answers.values())
+            slot_views.append({
+                "id": slot["id"],
+                "starts_at": slot["starts_at"],
+                "ends_at": slot["ends_at"],
+                "starts_display": start.strftime("%Y-%m-%d %H:%M"),
+                "ends_display": end.strftime("%Y-%m-%d %H:%M"),
+                "responses": response_details,
+                "missing_names": missing_names,
+                "unavailable_names": unavailable_names,
+                "can_count": can_count,
+                "maybe_count": maybe_count,
+                "no_count": no_count,
+                "provisional": bool(missing_names),
+                "unanimous": (
+                    bool(participants)
+                    and all(answers.get(participant["id"]) == "可以"
+                            for participant in participants)
+                ),
+            })
+
+        slot_views.sort(
+            key=lambda slot: (
+                not slot["unanimous"],
+                -slot["can_count"],
+                -slot["maybe_count"],
+                slot["starts_at"],
+                slot["id"],
+            )
+        )
+        meeting_view = {
+            "id": meeting["id"],
+            "title": meeting["title"],
+            "organizer_id": meeting["organizer_id"],
+            "organizer_name": meeting["organizer_name"],
+            "participants": [
+                {"id": participant["id"], "name": participant["name"]}
+                for participant in participants
+            ],
+            "participant_ids": [participant["id"] for participant in participants],
+            "participant_names": [participant["name"] for participant in participants],
+            "slots": slot_views,
+        }
+
+        if meeting["status"] == "已定案":
+            final_slot = next(
+                (slot for slot in slot_views
+                 if slot["id"] == meeting["finalized_slot_id"]),
+                None,
+            )
+            if final_slot is None:
+                raise RuntimeError(
+                    f"Meeting {meeting['id']} refers to a missing finalized slot."
+                )
+            meeting_view["final_slot"] = final_slot
+            finalized_meetings.append(meeting_view)
+        else:
+            open_meetings.append(meeting_view)
+
+    return open_meetings, finalized_meetings
+
+
+def resolve_task_member_filter(db, project_id, member_id_value):
+    member_id_value = member_id_value.strip()
+    if not member_id_value:
+        return None
+    try:
+        member_id = int(member_id_value)
+    except ValueError:
+        abort(400, description="請選擇有效的組員。")
+
+    member = db.execute(
+        "SELECT id FROM members WHERE id = ? AND project_id = ?",
+        (member_id, project_id),
+    ).fetchone()
+    if member is None:
+        abort(400, description="請選擇這個專案的組員。")
+    return member_id
+
+
+def load_project_tasks(db, project_id, selected_member_id):
+    task_counts = db.execute(
+        """
+        SELECT COUNT(*) AS total,
+               COALESCE(SUM(CASE WHEN status = '已完成' THEN 1 ELSE 0 END), 0)
+                   AS completed
+        FROM tasks
+        WHERE project_id = ?
+        """,
+        (project_id,),
+    ).fetchone()
+
+    task_query = """
+        SELECT tasks.id, tasks.title, tasks.due_date, tasks.status,
+               tasks.owner_id, tasks.reviewer_id, tasks.submission_url,
+               tasks.return_reason,
+               members.name AS owner_name, reviewers.name AS reviewer_name
+        FROM tasks
+        LEFT JOIN members ON members.id = tasks.owner_id
+        LEFT JOIN members AS reviewers ON reviewers.id = tasks.reviewer_id
+        WHERE tasks.project_id = ?
+    """
+    task_params = [project_id]
+    if selected_member_id is not None:
+        task_query += """
+            AND tasks.owner_id = ?
+            AND tasks.status IN ('進行中', '待確認')
+        """
+        task_params.append(selected_member_id)
+    task_query += " ORDER BY tasks.due_date, tasks.id"
+    tasks = db.execute(task_query, task_params).fetchall()
+    return task_counts, tasks
+
+
+def render_task_list(tasks, active_members, current_member_id):
+    return render_template_string(
+        TASK_LIST_TEMPLATE,
+        tasks=tasks,
+        active_members=active_members,
+        current_member_id=current_member_id,
+    )
+
+
+@app.get("/")
+def home():
+    if session.get("user_id") is not None:
+        return redirect(url_for("my_projects"))
+    return redirect(url_for("login"))
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if session.get("user_id") is not None:
+        return redirect(url_for("my_projects"))
+
+    error = None
+    if request.method == "POST":
+        username = request.form.get("username", "").strip().casefold()
+        password = request.form.get("password", "")
+        if not re.fullmatch(r"[a-z0-9_.-]{3,32}", username):
+            error = "帳號請使用 3 到 32 個英文字母、數字、底線、句點或連字號。"
+        elif len(password) < 12 or len(password) > 128:
+            error = "密碼長度需為 12 到 128 個字元。"
+        else:
+            try:
+                with closing(connect_db()) as db, db:
+                    result = db.execute(
+                        """
+                        INSERT INTO users (username, password_hash, created_at)
+                        VALUES (?, ?, ?)
+                        RETURNING id
+                        """,
+                        (
+                            username,
+                            generate_password_hash(password),
+                            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        ),
+                    )
+                    user_id = result.fetchone()[0]
+                    result.close()
+            except IntegrityError:
+                error = "這個帳號已經被使用。"
+            else:
+                next_url = session.get("_next", "")
+                session.clear()
+                session["user_id"] = user_id
+                session.permanent = True
+                return redirect_after_login(next_url)
+
+    return render_template_string(
+        AUTH_PAGE,
+        mode="register",
+        title="註冊",
+        error=error,
+    ), 400 if error else 200
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if session.get("user_id") is not None:
+        return redirect(url_for("my_projects"))
+
+    error = None
+    if request.method == "POST":
+        username = request.form.get("username", "").strip().casefold()
+        password = request.form.get("password", "")
+        with closing(connect_db()) as db:
+            user = db.execute(
+                "SELECT id, password_hash FROM users WHERE username = ?",
+                (username,),
+            ).fetchone()
+        if user is None or not check_password_hash(user[1], password):
+            error = "帳號或密碼不正確。"
+        else:
+            next_url = session.get("_next", "")
+            session.clear()
+            session["user_id"] = user[0]
+            session.permanent = True
+            return redirect_after_login(next_url)
+
+    return render_template_string(
+        AUTH_PAGE,
+        mode="login",
+        title="登入",
+        error=error,
+    ), 400 if error else 200
+
+
+@app.post("/logout")
+@login_required
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.get("/projects")
+@login_required
+def my_projects():
+    user_id = session["user_id"]
+    with closing(connect_db()) as db:
+        projects = db.execute(
+            """
+            SELECT projects.id, projects.name, members.name AS member_name,
+                   project_memberships.role
+            FROM project_memberships
+            JOIN projects ON projects.id = project_memberships.project_id
+            JOIN members ON members.id = project_memberships.member_id
+            WHERE project_memberships.user_id = ?
+            ORDER BY projects.id DESC
+            """,
+            (user_id,),
+        ).fetchall()
+        user = db.execute(
+            "SELECT username FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+
+    if user is None:
+        session.clear()
+        return redirect(url_for("login"))
+    return render_template_string(
+        PROJECTS_PAGE,
+        username=user[0],
+        projects=projects,
+    )
+
+
+@app.route("/projects/new", methods=["GET", "POST"])
+@login_required
+def create_project():
+    error = None
+    if request.method == "POST":
+        project_name = request.form.get("project_name", "").strip()
+        count = request.form.get("count", type=int)
+        owner_member_index = request.form.get("owner_member_index", type=int)
+        names = [name.strip() for name in request.form.getlist("member_name")]
+        groups = request.form.getlist("group")
+        skills = request.form.getlist("skills")
+        valid_count = (
+            count is not None
+            and 1 <= count <= 20
+            and len(names) == len(groups) == len(skills) == count
+        )
+        if (
+            not 1 <= len(project_name) <= 80
+            or not valid_count
+            or not all(names)
+            or owner_member_index is None
+            or not 0 <= owner_member_index < count
+        ):
+            error = "請填寫專案名稱、每位組員姓名，並標記自己的組員資料。"
+        else:
+            with closing(connect_db()) as db, db:
+                result = db.execute(
+                    "INSERT INTO projects (name) VALUES (?) RETURNING id",
+                    (project_name,),
+                )
+                project_id = result.fetchone()[0]
+                result.close()
+                for index, (name, group, skill) in enumerate(
+                    zip(names, groups, skills)
+                ):
+                    member_result = db.execute(
+                        """
+                        INSERT INTO members (project_id, name, group_name, skills)
+                        VALUES (?, ?, ?, ?)
+                        RETURNING id
+                        """,
+                        (project_id, name, group.strip(), skill.strip()),
+                    )
+                    member_id = member_result.fetchone()[0]
+                    member_result.close()
+                    if index == owner_member_index:
+                        db.execute(
+                            """
+                            INSERT INTO project_memberships
+                                (project_id, user_id, member_id, role)
+                            VALUES (?, ?, ?, 'owner')
+                            """,
+                            (project_id, session["user_id"], member_id),
+                        )
+            return redirect(url_for("project_page", project_id=project_id))
+
+    return render_template_string(
+        PAGE,
+        project_name=None,
+        current_username=get_current_username(),
+        error=error,
+    ), 400 if error else 200
+
+
+def get_current_username():
+    user_id = session.get("user_id")
+    if user_id is None:
+        return None
+    with closing(connect_db()) as db:
+        user = db.execute(
+            "SELECT username FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+    return user[0] if user else None
+
+
+@app.post("/projects/<int:project_id>/invitations")
+@login_required
+def create_project_invitation(project_id):
+    member_id = request.form.get("member_id", type=int)
+    if member_id is None:
+        abort(400, description="請選擇要邀請的組員名額。")
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    expires_at = (now + timedelta(days=7)).isoformat()
+    token = secrets.token_urlsafe(32)
+    with closing(connect_db()) as db, db:
+        membership = require_project_membership(db, project_id)
+        if membership[1] != "owner":
+            abort(403)
+
+        member = db.execute(
+            """
+            SELECT id FROM members
+            WHERE id = ? AND project_id = ?
+                AND NOT EXISTS (
+                    SELECT 1 FROM project_memberships
+                    WHERE project_memberships.project_id = members.project_id
+                        AND project_memberships.member_id = members.id
+                )
+            """,
+            (member_id, project_id),
+        ).fetchone()
+        if member is None:
+            abort(400, description="這個組員名額無效或已有人加入。")
+
+        db.execute(
+            """
+            UPDATE project_invitations
+            SET revoked_at = ?
+            WHERE project_id = ? AND member_id = ?
+                AND accepted_at IS NULL AND revoked_at IS NULL
+            """,
+            (now.isoformat(), project_id, member_id),
+        )
+        db.execute(
+            """
+            INSERT INTO project_invitations
+                (token_hash, project_id, member_id, created_by,
+                 created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                hash_invitation_token(token),
+                project_id,
+                member_id,
+                session["user_id"],
+                now.isoformat(),
+                expires_at,
+            ),
+        )
+
+    invitation_url = url_for("accept_invitation", token=token, _external=True)
+    flash(invitation_url, "invitation")
+    return redirect(url_for("project_page", project_id=project_id))
+
+
+@app.route("/invites/<token>", methods=["GET", "POST"])
+def accept_invitation(token):
+    token_hash = hash_invitation_token(token)
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    with closing(connect_db()) as db:
+        invitation = db.execute(
+            """
+            SELECT project_invitations.project_id, project_invitations.member_id,
+                   projects.name AS project_name, members.name AS member_name
+            FROM project_invitations
+            JOIN projects ON projects.id = project_invitations.project_id
+            JOIN members ON members.id = project_invitations.member_id
+                AND members.project_id = project_invitations.project_id
+            WHERE project_invitations.token_hash = ?
+                AND project_invitations.accepted_at IS NULL
+                AND project_invitations.revoked_at IS NULL
+                AND project_invitations.expires_at > ?
+            """,
+            (token_hash, now),
+        ).fetchone()
+    if invitation is None:
+        abort(404)
+
+    if session.get("user_id") is None:
+        session["_next"] = request.full_path.rstrip("?")
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        with closing(connect_db()) as db, db:
+            current_invitation = db.execute(
+                """
+                SELECT project_id, member_id
+                FROM project_invitations
+                WHERE token_hash = ? AND accepted_at IS NULL
+                    AND revoked_at IS NULL AND expires_at > ?
+                """,
+                (token_hash, now),
+            ).fetchone()
+            if current_invitation is None:
+                abort(404)
+
+            project_id, member_id = current_invitation
+            if get_project_membership(db, project_id, session["user_id"]):
+                abort(409, description="你的帳號已加入這個專案。")
+            assigned_member = db.execute(
+                """
+                SELECT 1 FROM project_memberships
+                WHERE project_id = ? AND member_id = ?
+                """,
+                (project_id, member_id),
+            ).fetchone()
+            if assigned_member:
+                abort(409, description="這個組員名額已有人加入。")
+
+            result = db.execute(
+                """
+                UPDATE project_invitations
+                SET accepted_by = ?, accepted_at = ?
+                WHERE token_hash = ? AND accepted_at IS NULL
+                    AND revoked_at IS NULL AND expires_at > ?
+                """,
+                (session["user_id"], now, token_hash, now),
+            )
+            if result.rowcount != 1:
+                abort(409, description="邀請已被使用，請向專案 owner 取得新連結。")
+            db.execute(
+                """
+                INSERT INTO project_memberships
+                    (project_id, user_id, member_id, role)
+                VALUES (?, ?, ?, 'member')
+                """,
+                (project_id, session["user_id"], member_id),
+            )
+        return redirect(url_for("project_page", project_id=project_id))
+
+    return render_template_string(
+        INVITATION_PAGE,
+        project_name=invitation["project_name"],
+        member_name=invitation["member_name"],
+        username=get_current_username(),
+    )
+
+
+@app.route("/projects/<int:project_id>", methods=["GET", "POST"])
+@login_required
+def project_page(project_id):
+    task_error = None
+
+    with closing(connect_db()) as db, db:
+        project = db.execute(
+            "SELECT name FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+
+        if project is None:
+            abort(404)
+        membership = get_project_membership(db, project_id, session["user_id"])
+        if membership is None:
+            abort(404)
+
+        # 按下「發布任務」時，檢查表單並存進這個專案。
+        if request.method == "POST":
+            title = request.form.get("task_title", "").strip()
+            due_date = request.form.get("due_date", "").strip()
+
+            try:
+                due_date = date.fromisoformat(due_date).isoformat()
+            except ValueError:
+                task_error = "請選擇有效的交件日期。"
+
+            if not 1 <= len(title) <= 100:
+                task_error = "請輸入 1 到 100 字的任務名稱。"
+
+            if task_error is None:
+                db.execute(
+                    """
+                    INSERT INTO tasks (project_id, title, due_date)
+                    VALUES (?, ?, ?)
+                    """,
+                    (project_id, title, due_date),
+                )
+                # 存好後重新開啟專案頁，重新整理也只會讀取清單。
+                return redirect(url_for("project_page", project_id=project_id))
+
+        members = db.execute(
+            """
+            SELECT members.id, members.name, members.group_name AS "group",
+                   members.skills, users.username
+            FROM members
+            LEFT JOIN project_memberships
+                ON project_memberships.project_id = members.project_id
+                AND project_memberships.member_id = members.id
+            LEFT JOIN users ON users.id = project_memberships.user_id
+            WHERE members.project_id = ?
+            ORDER BY members.id
+            """,
+            (project_id,),
+        ).fetchall()
+        active_members = db.execute(
+            """
+            SELECT members.id, members.name
+            FROM project_memberships
+            JOIN members
+                ON members.id = project_memberships.member_id
+                AND members.project_id = project_memberships.project_id
+            WHERE project_memberships.project_id = ?
+            ORDER BY members.id
+            """,
+            (project_id,),
+        ).fetchall()
+
+        unlinked_members = [
+            member for member in members if member["username"] is None
+        ]
+        selected_member_id = resolve_task_member_filter(
+            db, project_id, request.args.get("member_id", "")
+        )
+        task_counts, tasks = load_project_tasks(
+            db, project_id, selected_member_id
+        )
+        open_meetings, finalized_meetings = load_meeting_views(db, project_id)
+        user = db.execute(
+            "SELECT username FROM users WHERE id = ?", (session["user_id"],)
+        ).fetchone()
+
+    return render_template_string(
+        PAGE,
+        project_id=project_id,
+        project_name=project["name"],
+        current_username=user["username"],
+        current_member_id=membership["member_id"],
+        current_member_name=membership["member_name"],
+        is_project_owner=membership["role"] == "owner",
+        unlinked_members=unlinked_members,
+        active_members=active_members,
+        members=members,
+        total_task_count=task_counts["total"],
+        completed_task_count=task_counts["completed"],
+        tasks=tasks,
+        task_error=task_error,
+        selected_member_id=selected_member_id,
+        task_list_html=render_task_list(
+            tasks, active_members, membership["member_id"]
+        ),
+        meeting_slot_numbers=range(1, 6),
+        open_meetings=open_meetings,
+        finalized_meetings=finalized_meetings,
+    )
+
+
+@app.get("/projects/<int:project_id>/tasks")
+@login_required
+def project_tasks(project_id):
+    with closing(connect_db()) as db:
+        membership = require_project_membership(db, project_id)
+        selected_member_id = resolve_task_member_filter(
+            db, project_id, request.args.get("member_id", "")
+        )
+        task_counts, tasks = load_project_tasks(
+            db, project_id, selected_member_id
+        )
+        active_members = db.execute(
+            """
+            SELECT members.id, members.name
+            FROM project_memberships
+            JOIN members
+                ON members.id = project_memberships.member_id
+                AND members.project_id = project_memberships.project_id
+            WHERE project_memberships.project_id = ?
+            ORDER BY members.id
+            """,
+            (project_id,),
+        ).fetchall()
+
+    return jsonify(
+        task_list_html=render_task_list(
+            tasks, active_members, membership["member_id"]
+        ),
+        completed_count=task_counts["completed"],
+        total_count=task_counts["total"],
+    )
+
+
+def parse_calendar_month(month_value):
+    if month_value:
+        try:
+            month_start = date.fromisoformat(month_value + "-01")
+        except ValueError:
+            abort(400, description="月份格式應為 YYYY-MM。")
+        if month_start.strftime("%Y-%m") != month_value:
+            abort(400, description="月份格式應為 YYYY-MM。")
+    else:
+        today = date.today()
+        month_start = today.replace(day=1)
+        month_value = month_start.strftime("%Y-%m")
+
+    month_end = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
+    return month_value, month_start, month_end
+
+
+def resolve_calendar_member(db, project_id, member_value):
+    member_value = member_value.strip()
+    if not member_value:
+        return None
+    try:
+        member_id = int(member_value)
+    except ValueError:
+        abort(400, description="請選擇有效的組員。")
+
+    member = db.execute(
+        "SELECT id FROM members WHERE id = ? AND project_id = ?",
+        (member_id, project_id),
+    ).fetchone()
+    if member is None:
+        abort(400, description="請選擇目前專案的組員。")
+    return member_id
+
+
+def load_calendar_events(db, project_id, month_start, month_end, member_id):
+    task_query = """
+        SELECT tasks.id, tasks.title, tasks.due_date, tasks.status,
+               tasks.owner_id, members.name AS owner_name
+        FROM tasks
+        LEFT JOIN members ON members.id = tasks.owner_id
+        WHERE tasks.project_id = ?
+            AND tasks.due_date >= ?
+            AND tasks.due_date < ?
+    """
+    task_params = [project_id, month_start.isoformat(), month_end.isoformat()]
+    if member_id is not None:
+        task_query += " AND tasks.owner_id = ?"
+        task_params.append(member_id)
+    task_query += " ORDER BY tasks.due_date, tasks.id"
+    task_rows = db.execute(task_query, task_params).fetchall()
+
+    meeting_query = """
+        SELECT meetings.id, meetings.title,
+               meeting_slots.starts_at, meeting_slots.ends_at
+        FROM meetings
+        JOIN meeting_slots
+            ON meeting_slots.id = meetings.finalized_slot_id
+            AND meeting_slots.meeting_id = meetings.id
+        WHERE meetings.project_id = ?
+            AND meetings.status = '已定案'
+            AND meeting_slots.starts_at >= ?
+            AND meeting_slots.starts_at < ?
+    """
+    meeting_params = [
+        project_id,
+        month_start.isoformat() + "T00:00:00",
+        month_end.isoformat() + "T00:00:00",
+    ]
+    if member_id is not None:
+        meeting_query += """
+            AND EXISTS (
+                SELECT 1
+                FROM meeting_participants
+                WHERE meeting_participants.meeting_id = meetings.id
+                    AND meeting_participants.member_id = ?
+            )
+        """
+        meeting_params.append(member_id)
+    meeting_query += " ORDER BY meeting_slots.starts_at, meetings.id"
+    meeting_rows = db.execute(meeting_query, meeting_params).fetchall()
+
+    events = []
+    for task in task_rows:
+        events.append({
+            "kind": "task",
+            "id": task["id"],
+            "date": date.fromisoformat(task["due_date"]),
+            "label": "任務截止",
+            "title": task["title"],
+            "time_text": "全天",
+            "status": task["status"],
+            "owner_name": task["owner_name"],
+            "sort_time": "",
+        })
+
+    for meeting in meeting_rows:
+        start = datetime.fromisoformat(meeting["starts_at"])
+        end = datetime.fromisoformat(meeting["ends_at"])
+        if start.date() == end.date():
+            time_text = f"{start:%H:%M}–{end:%H:%M}"
+        else:
+            time_text = f"{start:%m-%d %H:%M}–{end:%m-%d %H:%M}"
+        events.append({
+            "kind": "meeting",
+            "id": meeting["id"],
+            "date": start.date(),
+            "starts_at": start,
+            "ends_at": end,
+            "label": "會議",
+            "title": meeting["title"],
+            "time_text": time_text,
+            "status": "",
+            "owner_name": "",
+            "sort_time": start.isoformat(),
+        })
+
+    events.sort(
+        key=lambda event: (
+            event["date"],
+            event["sort_time"] != "",
+            event["sort_time"],
+            event["title"],
+            event["id"],
+        )
+    )
+    return events
+
+
+def escape_ical_text(value):
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\n", "\\n")
+        .replace(",", "\\,")
+        .replace(";", "\\;")
+    )
+
+
+def fold_ical_line(line):
+    folded = []
+    current = ""
+    current_size = 0
+    for character in line:
+        character_size = len(character.encode("utf-8"))
+        if current and current_size + character_size > 75:
+            folded.append(current)
+            current = " " + character
+            current_size = 1 + character_size
+        else:
+            current += character
+            current_size += character_size
+    folded.append(current)
+    return "\r\n".join(folded)
+
+
+def make_ical_calendar(project_name, project_id, month_value, events):
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Group Relay//Calendar//ZH",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        f"X-WR-CALNAME:{escape_ical_text(project_name)} - {month_value}",
+        "BEGIN:VTIMEZONE",
+        "TZID:Asia/Taipei",
+        "X-LIC-LOCATION:Asia/Taipei",
+        "BEGIN:STANDARD",
+        "DTSTART:19790101T000000",
+        "TZOFFSETFROM:+0800",
+        "TZOFFSETTO:+0800",
+        "TZNAME:Taipei Standard Time",
+        "END:STANDARD",
+        "END:VTIMEZONE",
+    ]
+
+    for event in events:
+        if event["kind"] == "task":
+            due_date = event["date"]
+            summary = f"任務截止：{event['title']}"
+            description = f"狀態：{event['status']}"
+            if event["owner_name"]:
+                description += f"；負責人：{event['owner_name']}"
+            if event["status"] == "已完成":
+                summary = f"已完成｜{summary}"
+            lines.extend([
+                "BEGIN:VEVENT",
+                f"UID:task-{project_id}-{event['id']}@group-relay",
+                f"DTSTAMP:{timestamp}",
+                f"DTSTART;VALUE=DATE:{due_date:%Y%m%d}",
+                f"DTEND;VALUE=DATE:{(due_date + timedelta(days=1)):%Y%m%d}",
+                f"SUMMARY:{escape_ical_text(summary)}",
+                f"DESCRIPTION:{escape_ical_text(description)}",
+                "CATEGORIES:任務截止",
+                "END:VEVENT",
+            ])
+        else:
+            lines.extend([
+                "BEGIN:VEVENT",
+                f"UID:meeting-{project_id}-{event['id']}@group-relay",
+                f"DTSTAMP:{timestamp}",
+                f"DTSTART;TZID=Asia/Taipei:{event['starts_at']:%Y%m%dT%H%M%S}",
+                f"DTEND;TZID=Asia/Taipei:{event['ends_at']:%Y%m%dT%H%M%S}",
+                f"SUMMARY:{escape_ical_text('會議：' + event['title'])}",
+                "CATEGORIES:會議",
+                "END:VEVENT",
+            ])
+
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(fold_ical_line(line) for line in lines) + "\r\n"
+
+
+@app.get("/projects/<int:project_id>/calendar")
+@login_required
+def project_calendar(project_id):
+    month_value, month_start, month_end = parse_calendar_month(
+        request.args.get("month", "").strip()
+    )
+    selected_day = None
+    day_value = request.args.get("day", "").strip()
+    if day_value:
+        try:
+            selected_day = date.fromisoformat(day_value)
+        except ValueError:
+            abort(400, description="日期格式應為 YYYY-MM-DD。")
+        if (selected_day.year, selected_day.month) != (
+            month_start.year,
+            month_start.month,
+        ):
+            abort(400, description="所選日期不在目前月份。")
+
+    with closing(connect_db()) as db, db:
+        project = db.execute(
+            "SELECT name FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        if project is None:
+            abort(404)
+        require_project_membership(db, project_id)
+
+        members = db.execute(
+            """
+            SELECT id, name
+            FROM members
+            WHERE project_id = ?
+            ORDER BY id
+            """,
+            (project_id,),
+        ).fetchall()
+        selected_member_id = resolve_calendar_member(
+            db, project_id, request.args.get("member_id", "")
+        )
+        events = load_calendar_events(
+            db, project_id, month_start, month_end, selected_member_id
+        )
+
+    events_by_day = {}
+    for event in events:
+        events_by_day.setdefault(event["date"].isoformat(), []).append(event)
+
+    calendar_weeks = [
+        [
+            date(month_start.year, month_start.month, day) if day else None
+            for day in week
+        ]
+        for week in calendar.monthcalendar(month_start.year, month_start.month)
+    ]
+    previous_month = (month_start - timedelta(days=1)).strftime("%Y-%m")
+    next_month = month_end.strftime("%Y-%m")
+
+    return render_template_string(
+        CALENDAR_PAGE,
+        project_id=project_id,
+        project_name=project["name"],
+        current_username=get_current_username(),
+        members=members,
+        month_value=month_value,
+        month_label=f"{month_start.year} 年 {month_start.month} 月",
+        previous_month=previous_month,
+        next_month=next_month,
+        selected_member_id=selected_member_id,
+        member_filter=selected_member_id if selected_member_id is not None else "",
+        selected_day=selected_day,
+        calendar_weeks=calendar_weeks,
+        events_by_day=events_by_day,
+    )
+
+
+@app.get("/projects/<int:project_id>/calendar.ics")
+@login_required
+def export_calendar_ics(project_id):
+    month_value, month_start, month_end = parse_calendar_month(
+        request.args.get("month", "").strip()
+    )
+    with closing(connect_db()) as db, db:
+        project = db.execute(
+            "SELECT name FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        if project is None:
+            abort(404)
+        require_project_membership(db, project_id)
+        selected_member_id = resolve_calendar_member(
+            db, project_id, request.args.get("member_id", "")
+        )
+        events = load_calendar_events(
+            db, project_id, month_start, month_end, selected_member_id
+        )
+
+    response = Response(
+        make_ical_calendar(project["name"], project_id, month_value, events),
+        content_type="text/calendar; charset=utf-8",
+    )
+    response.headers["Content-Disposition"] = (
+        f'attachment; filename="group-relay-{project_id}-{month_value}.ics"'
+    )
+    return response
+
+
+@app.post("/tasks/<int:task_id>/claim")
+@login_required
+def claim_task(task_id):
+    with closing(connect_db()) as db, db:
+        task = db.execute(
+            "SELECT project_id FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if task is None:
+            abort(404)
+
+        project_id = task[0]
+        membership = require_project_membership(db, project_id)
+
+        result = db.execute(
+            """
+            UPDATE tasks
+            SET owner_id = ?, status = '進行中'
+            WHERE id = ? AND owner_id IS NULL AND status = '待認領'
+            """,
+            (membership[0], task_id),
+        )
+        if result.rowcount != 1:
+            abort(409, description="任務已被認領或狀態已變更。")
+
+    return redirect(url_for("project_page", project_id=project_id))
+
+
+@app.post("/tasks/<int:task_id>/submit")
+@login_required
+def submit_task(task_id):
+    reviewer_id = request.form.get("reviewer_id", type=int)
+    submission_url = request.form.get("submission_url", "").strip()
+    if reviewer_id is None:
+        abort(400, description="請選擇確認人。")
+
+    if len(submission_url) > 2048:
+        abort(400, description="交件連結不可超過 2048 字。")
+    try:
+        url_parts = urlsplit(submission_url)
+    except ValueError:
+        abort(400, description="請輸入有效的 http 或 https 交件連結。")
+    if (
+        not submission_url
+        or url_parts.scheme not in ("http", "https")
+        or not url_parts.netloc
+    ):
+        abort(400, description="請輸入有效的 http 或 https 交件連結。")
+
+    with closing(connect_db()) as db, db:
+        task = db.execute(
+            "SELECT project_id, owner_id, status FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if task is None:
+            abort(404)
+
+        project_id, owner_id, status = task
+        membership = require_project_membership(db, project_id)
+        if status != "進行中":
+            abort(400, description="只有進行中的任務可以交件。")
+        if owner_id is None or membership[0] != owner_id:
+            abort(403, description="只有任務負責人可以交件。")
+        if reviewer_id == membership[0]:
+            abort(400, description="確認人必須與負責人不同。")
+
+        reviewer = db.execute(
+            """
+            SELECT member_id FROM project_memberships
+            WHERE member_id = ? AND project_id = ?
+            """,
+            (reviewer_id, project_id),
+        ).fetchone()
+        if reviewer is None:
+            abort(400, description="請選擇這個專案的確認人。")
+
+        result = db.execute(
+            """
+            UPDATE tasks
+            SET submission_url = ?, reviewer_id = ?, return_reason = NULL,
+                status = '待確認'
+            WHERE id = ? AND owner_id = ? AND status = '進行中'
+            """,
+            (submission_url, reviewer_id, task_id, owner_id),
+        )
+        if result.rowcount != 1:
+            abort(409, description="任務狀態已變更，請重新載入頁面。")
+
+    return redirect(url_for("project_page", project_id=project_id))
+
+
+@app.post("/tasks/<int:task_id>/review")
+@login_required
+def review_task(task_id):
+    decision = request.form.get("decision", "")
+    return_reason = request.form.get("return_reason", "").strip()
+    if decision not in ("confirm", "return"):
+        abort(400, description="請選擇確認完成或退回修改。")
+    if decision == "return" and not return_reason:
+        abort(400, description="退回修改時必須填寫原因。")
+    if decision == "return" and len(return_reason) > 500:
+        abort(400, description="退回原因不可超過 500 字。")
+
+    with closing(connect_db()) as db, db:
+        task = db.execute(
+            "SELECT project_id, reviewer_id, status FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if task is None:
+            abort(404)
+
+        project_id, reviewer_id, status = task
+        membership = require_project_membership(db, project_id)
+        if status != "待確認":
+            abort(400, description="只有待確認的任務可以審核。")
+        if reviewer_id is None or membership[0] != reviewer_id:
+            abort(403, description="只有指定的確認人可以審核。")
+
+        if decision == "confirm":
+            result = db.execute(
+                """
+                UPDATE tasks
+                SET status = '已完成'
+                WHERE id = ? AND reviewer_id = ? AND status = '待確認'
+                """,
+                (task_id, reviewer_id),
+            )
+        else:
+            result = db.execute(
+                """
+                UPDATE tasks
+                SET status = '進行中', return_reason = ?
+                WHERE id = ? AND reviewer_id = ? AND status = '待確認'
+                """,
+                (return_reason, task_id, reviewer_id),
+            )
+        if result.rowcount != 1:
+            abort(409, description="任務狀態已變更，請重新載入頁面。")
+
+    return redirect(url_for("project_page", project_id=project_id))
+
+
+@app.post("/projects/<int:project_id>/meetings")
+@login_required
+def create_meeting(project_id):
+    title = request.form.get("meeting_title", "").strip()
+    participant_values = request.form.getlist("participant_ids")
+    start_values = request.form.getlist("slot_start")
+    end_values = request.form.getlist("slot_end")
+
+    if not 1 <= len(title) <= 100:
+        abort(400, description="會議名稱請輸入 1 到 100 字。")
+    try:
+        participant_ids = [int(value) for value in participant_values]
+    except ValueError:
+        abort(400, description="參加者資料無效。")
+    if not participant_ids or len(set(participant_ids)) != len(participant_ids):
+        abort(400, description="請選擇至少一位且不重複的參加者。")
+    if len(start_values) != len(end_values) or len(start_values) > 5:
+        abort(400, description="請提供 3 到 5 個完整的候選時段。")
+
+    slots = []
+    for start_value, end_value in zip(start_values, end_values):
+        start_value = start_value.strip()
+        end_value = end_value.strip()
+        if not start_value and not end_value:
+            continue
+        if not start_value or not end_value:
+            abort(400, description="每個候選時段都要填開始和結束時間。")
+        try:
+            start = datetime.fromisoformat(start_value)
+            end = datetime.fromisoformat(end_value)
+        except ValueError:
+            abort(400, description="請輸入有效的候選時段。")
+        if start.tzinfo is not None or end.tzinfo is not None:
+            abort(400, description="請使用本機時間填寫候選時段。")
+        if end <= start:
+            abort(400, description="候選時段的結束時間必須晚於開始時間。")
+        slots.append((start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")))
+    if not 3 <= len(slots) <= 5:
+        abort(400, description="請提供 3 到 5 個候選時段。")
+
+    with closing(connect_db()) as db, db:
+        project = db.execute(
+            "SELECT id FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        if project is None:
+            abort(404)
+        membership = require_project_membership(db, project_id)
+        organizer_id = membership[0]
+
+        project_member_ids = {
+            row[0]
+            for row in db.execute(
+                """
+                SELECT member_id FROM project_memberships
+                WHERE project_id = ?
+                """,
+                (project_id,),
+            ).fetchall()
+        }
+        if not set(participant_ids).issubset(project_member_ids):
+            abort(400, description="參加者必須已加入目前專案。")
+
+        result = db.execute(
+            """
+            INSERT INTO meetings (project_id, title, organizer_id)
+            VALUES (?, ?, ?)
+            RETURNING id
+            """,
+            (project_id, title, organizer_id),
+        )
+        meeting_id = result.fetchone()[0]
+        result.close()
+        db.executemany(
+            """
+            INSERT INTO meeting_participants (meeting_id, member_id)
+            VALUES (?, ?)
+            """,
+            [(meeting_id, member_id) for member_id in participant_ids],
+        )
+        db.executemany(
+            """
+            INSERT INTO meeting_slots (meeting_id, starts_at, ends_at)
+            VALUES (?, ?, ?)
+            """,
+            [
+                (meeting_id, start, end)
+                for start, end in slots
+            ],
+        )
+
+    return redirect(url_for("project_page", project_id=project_id))
+
+
+@app.post("/meetings/<int:meeting_id>/slots/<int:slot_id>/responses")
+@login_required
+def respond_to_meeting_slot(meeting_id, slot_id):
+    answer = request.form.get("answer", "")
+    if answer not in ("可以", "勉強可以", "不行"):
+        abort(400, description="請選擇有效的回覆。")
+
+    with closing(connect_db()) as db, db:
+        meeting = db.execute(
+            "SELECT project_id, status FROM meetings WHERE id = ?",
+            (meeting_id,),
+        ).fetchone()
+        if meeting is None:
+            abort(404)
+        project_id, status = meeting
+        membership = require_project_membership(db, project_id)
+        if status != "徵求回覆":
+            abort(400, description="這場會議已定案，不能再修改回覆。")
+
+        participant = db.execute(
+            """
+            SELECT 1 FROM meeting_participants
+            WHERE meeting_id = ? AND member_id = ?
+            """,
+            (meeting_id, membership[0]),
+        ).fetchone()
+        if participant is None:
+            abort(400, description="只有這場會議的參加者可以回覆。")
+
+        slot = db.execute(
+            "SELECT id FROM meeting_slots WHERE id = ? AND meeting_id = ?",
+            (slot_id, meeting_id),
+        ).fetchone()
+        if slot is None:
+            abort(404)
+
+        db.execute(
+            """
+            INSERT INTO meeting_responses (slot_id, member_id, answer)
+            VALUES (?, ?, ?)
+            ON CONFLICT(slot_id, member_id)
+            DO UPDATE SET answer = excluded.answer
+            """,
+            (slot_id, membership[0], answer),
+        )
+
+    return redirect(url_for("project_page", project_id=project_id))
+
+
+@app.post("/meetings/<int:meeting_id>/finalize")
+@login_required
+def finalize_meeting(meeting_id):
+    slot_id = request.form.get("slot_id", type=int)
+    if slot_id is None:
+        abort(400, description="請選擇定案時段。")
+
+    with closing(connect_db()) as db, db:
+        meeting = db.execute(
+            """
+            SELECT project_id, organizer_id, status
+            FROM meetings
+            WHERE id = ?
+            """,
+            (meeting_id,),
+        ).fetchone()
+        if meeting is None:
+            abort(404)
+        project_id, organizer_id, status = meeting
+        membership = require_project_membership(db, project_id)
+        if status != "徵求回覆":
+            abort(400, description="這場會議已經定案。")
+        if membership[0] != organizer_id:
+            abort(403, description="只有發起人可以定案。")
+
+        slot = db.execute(
+            "SELECT id FROM meeting_slots WHERE id = ? AND meeting_id = ?",
+            (slot_id, meeting_id),
+        ).fetchone()
+        if slot is None:
+            abort(400, description="請選擇這場會議的候選時段。")
+
+        missing_names = db.execute(
+            """
+            SELECT members.name
+            FROM meeting_participants
+            JOIN members ON members.id = meeting_participants.member_id
+            LEFT JOIN meeting_responses
+                ON meeting_responses.slot_id = ?
+                AND meeting_responses.member_id = meeting_participants.member_id
+            WHERE meeting_participants.meeting_id = ?
+                AND meeting_responses.member_id IS NULL
+            ORDER BY members.id
+            """,
+            (slot_id, meeting_id),
+        ).fetchall()
+        if missing_names:
+            names = "、".join(row[0] for row in missing_names)
+            abort(
+                400,
+                description=f"這個時段仍是暫定，尚未回覆：{names}",
+            )
+
+        result = db.execute(
+            """
+            UPDATE meetings
+            SET status = '已定案', finalized_slot_id = ?
+            WHERE id = ? AND organizer_id = ? AND status = '徵求回覆'
+            """,
+            (slot_id, meeting_id, organizer_id),
+        )
+        if result.rowcount != 1:
+            abort(409, description="會議狀態已變更，請重新載入頁面。")
+
+    return redirect(url_for("project_page", project_id=project_id))
