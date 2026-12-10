@@ -184,10 +184,11 @@ class PostgresIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(accept_response.status_code, 200)
 
+        task_page_path = f"{project_path}/tasks"
         task_response = bob.post(
-            project_path,
+            task_page_path,
             data={
-                "csrf_token": self.csrf_token(bob, project_path),
+                "csrf_token": self.csrf_token(bob, task_page_path),
                 "task_title": "PostgreSQL persistence task",
                 "due_date": "2026-12-20",
             },

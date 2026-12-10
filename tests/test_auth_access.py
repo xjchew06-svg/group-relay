@@ -396,8 +396,40 @@ class AuthAccessTests(unittest.TestCase):
         project_html = alice.get(project_path).get_data(as_text=True)
         self.assertNotIn("operator_id", project_html)
         self.assertNotIn("測試操作人", project_html)
-        self.assertIn('id="task-list"', project_html)
-        self.assertIn("window.setInterval(pollTasks, 5000)", project_html)
+        self.assertIn("這是我的資料", alice.get("/projects/new").get_data(as_text=True))
+        self.assertIn("專案概覽", project_html)
+        self.assertIn('role="progressbar"', project_html)
+        self.assertIn("grid-template-columns: minmax(0, 1fr)", project_html)
+        self.assertIn("--color-primary", project_html)
+        self.assertIn(":focus-visible", project_html)
+        self.assertIn("min-height: 44px", project_html)
+        task_page_path = f"{project_path}/tasks"
+        task_page_html = alice.get(task_page_path).get_data(as_text=True)
+        self.assertIn('id="task-list"', task_page_html)
+        self.assertIn("window.setInterval(pollTasks, 5000)", task_page_html)
+        self.assertIn("aria-current=\"page\"", task_page_html)
+        self.assertIn("task-status--pending", task_page_html)
+        self.assertEqual(
+            alice.get(f"{project_path}/meetings").status_code,
+            200,
+        )
+        self.assertEqual(
+            alice.get(f"{project_path}/calendar").status_code,
+            200,
+        )
+
+        publish_response = alice.post(
+            task_page_path,
+            data={
+                "csrf_token": self.csrf_token(alice, task_page_path),
+                "task_title": "Published from task page",
+                "due_date": "2026-12-24",
+            },
+        )
+        self.assertEqual(publish_response.status_code, 302)
+        self.assertTrue(
+            publish_response.headers["Location"].endswith(task_page_path)
+        )
 
         with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
             bob_member_id = db.execute(
@@ -534,7 +566,8 @@ class AuthAccessTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(organizer_id, alice_member_id)
 
-        bob_csrf = self.csrf_token(bob, project_path)
+        task_page_path = f"{project_path}/tasks"
+        bob_csrf = self.csrf_token(bob, task_page_path)
         claim_url = f"/tasks/{task_id}/claim"
         self.assertEqual(bob.post(claim_url).status_code, 400)
         self.assertEqual(
@@ -556,18 +589,19 @@ class AuthAccessTests(unittest.TestCase):
         self.assertEqual(status, "進行中")
 
         task_refresh = alice.get(
-            f"/projects/{project_id}/tasks",
+            f"/projects/{project_id}/tasks/updates",
             headers={"Accept": "application/json"},
         )
         self.assertEqual(task_refresh.status_code, 200)
         refresh_data = task_refresh.get_json()
         self.assertEqual(refresh_data["completed_count"], 0)
-        self.assertEqual(refresh_data["total_count"], 2)
+        self.assertEqual(refresh_data["total_count"], 3)
         self.assertIn("Claim and submit", refresh_data["task_list_html"])
         self.assertIn("Bob", refresh_data["task_list_html"])
+        self.assertIn("Published from task page", refresh_data["task_list_html"])
 
         filtered_refresh = alice.get(
-            f"/projects/{project_id}/tasks?member_id={bob_member_id}",
+            f"/projects/{project_id}/tasks/updates?member_id={bob_member_id}",
             headers={"Accept": "application/json"},
         )
         self.assertEqual(filtered_refresh.status_code, 200)
@@ -599,7 +633,8 @@ class AuthAccessTests(unittest.TestCase):
             ).status_code,
             302,
         )
-        alice_csrf = self.csrf_token(alice, project_path)
+        meetings_page_path = f"{project_path}/meetings"
+        alice_csrf = self.csrf_token(alice, meetings_page_path)
         self.assertEqual(
             alice.post(
                 f"/tasks/{task_id}/review",
@@ -631,6 +666,8 @@ class AuthAccessTests(unittest.TestCase):
         )
         for path in (
             project_path,
+            f"{project_path}/tasks",
+            f"{project_path}/meetings",
             f"{project_path}/calendar",
             f"{project_path}/calendar.ics",
         ):
@@ -700,7 +737,7 @@ class AuthAccessTests(unittest.TestCase):
         )
         self.assertEqual(
             charlie.get(
-                f"/projects/{project_id}/tasks",
+                f"/projects/{project_id}/tasks/updates",
                 headers={"Accept": "application/json"},
             ).status_code,
             404,
@@ -723,6 +760,15 @@ class AuthAccessTests(unittest.TestCase):
         self.assertEqual(
             alice.get(f"{project_path}/calendar").status_code, 200
         )
+        calendar_html = alice.get(f"{project_path}/calendar").get_data(
+            as_text=True
+        )
+        self.assertIn("aria-current=\"page\"", calendar_html)
+        self.assertIn("Team meeting", calendar_html)
+        self.assertIn("calendar-day-link", calendar_html)
+        self.assertIn("calendar-mobile-count", calendar_html)
+        self.assertIn("＋1 項", calendar_html)
+        self.assertIn("member_id=", calendar_html)
         self.assertEqual(
             alice.get(f"{project_path}/calendar.ics").status_code, 200
         )
