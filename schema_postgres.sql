@@ -20,8 +20,33 @@ CREATE TABLE IF NOT EXISTS tasks (
     owner_id BIGINT REFERENCES members(id),
     submission_url TEXT,
     reviewer_id BIGINT REFERENCES members(id),
-    return_reason TEXT
+    return_reason TEXT,
+    due_time TEXT,
+    cancelled_at TEXT,
+    cancelled_by BIGINT REFERENCES members(id),
+    previous_status TEXT
 );
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS due_time TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cancelled_at TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cancelled_by BIGINT REFERENCES members(id);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS previous_status TEXT;
+
+CREATE TABLE IF NOT EXISTS calendar_events (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    event_date TEXT NOT NULL,
+    is_all_day INTEGER NOT NULL DEFAULT 1 CHECK (is_all_day IN (0, 1)),
+    starts_at TEXT,
+    ends_at TEXT,
+    created_by BIGINT NOT NULL REFERENCES members(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS calendar_events_project_date_idx
+    ON calendar_events(project_id, event_date, starts_at);
 
 CREATE TABLE IF NOT EXISTS meetings (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

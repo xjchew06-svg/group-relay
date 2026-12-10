@@ -136,6 +136,32 @@ def initialize_sqlite():
             db.execute("ALTER TABLE tasks ADD COLUMN reviewer_id INTEGER REFERENCES members(id)")
         if "return_reason" not in columns:
             db.execute("ALTER TABLE tasks ADD COLUMN return_reason TEXT")
+        if "due_time" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN due_time TEXT")
+        if "cancelled_at" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN cancelled_at TEXT")
+        if "cancelled_by" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN cancelled_by INTEGER REFERENCES members(id)")
+        if "previous_status" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN previous_status TEXT")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS calendar_events (
+                id INTEGER PRIMARY KEY,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                event_date TEXT NOT NULL,
+                is_all_day INTEGER NOT NULL DEFAULT 1 CHECK (is_all_day IN (0, 1)),
+                starts_at TEXT,
+                ends_at TEXT,
+                created_by INTEGER NOT NULL REFERENCES members(id),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS calendar_events_project_date_idx
+            ON calendar_events(project_id, event_date, starts_at)
+        """)
         db.execute("""
             CREATE TABLE IF NOT EXISTS meetings (
                 id INTEGER PRIMARY KEY,
@@ -535,6 +561,9 @@ PAGE = """
             <p><label>交件期限
                 <input type="date" name="due_date" required>
             </label></p>
+            <p><label>截止時間（選填）
+                <input type="time" name="due_time">
+            </label></p>
 
             <button type="submit">發布任務</button>
         </form>
@@ -830,7 +859,7 @@ TASK_LIST_TEMPLATE = """
                 <dt>負責人</dt>
                 <dd>{{ task.owner_name or '待認領' }}</dd>
                 <dt>截止日</dt>
-                <dd>{{ task.due_date }}</dd>
+                <dd>{{ task.due_date }}{% if task.due_time %} {{ task.due_time }}{% endif %}</dd>
             </dl>
             <span class="task-status">狀態：{{ task.status }}</span>
 
@@ -1012,22 +1041,233 @@ CALENDAR_PAGE = """
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{ project_name }}｜行事曆</title>
     <style>
-        table { border-collapse: collapse; width: 100%; }
-        th, td { border: 1px solid #999; padding: 0.4rem; vertical-align: top; }
-        td { height: 7rem; width: 14.28%; }
-        td ul { margin: 0.3rem 0 0; padding-left: 1rem; }
+        * { box-sizing: border-box; }
+        :root {
+            --bg: #f7f8f5;
+            --surface: #fff;
+            --text: #18231b;
+            --border: #aeb8b1;
+            --primary: #23643b;
+            --focus: #0b65c2;
+            --radius: 12px;
+        }
+        body {
+            max-width: 1280px;
+            margin: 0 auto;
+            padding: clamp(12px, 2vw, 24px);
+            color: var(--text);
+            background: var(--bg);
+            font-size: clamp(16px, 1.1vw, 18px);
+            line-height: 1.5;
+        }
+        h1, h2, h3, p, dd, li, a, label { overflow-wrap: anywhere; }
+        a { color: var(--primary); }
+        button, input, select, textarea {
+            max-width: 100%;
+            font: inherit;
+        }
+        input, select, textarea {
+            width: 100%;
+            min-height: 44px;
+            padding: 8px 10px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: var(--surface);
+        }
+        button, .button-link {
+            min-height: 44px;
+            padding: 8px 14px;
+            border: 1px solid var(--primary);
+            border-radius: 8px;
+            color: #fff;
+            background: var(--primary);
+            cursor: pointer;
+            text-decoration: none;
+            touch-action: manipulation;
+        }
+        button:hover, .button-link:hover { background: #174927; }
+        button:focus-visible, a:focus-visible, input:focus-visible,
+        select:focus-visible, textarea:focus-visible {
+            outline: 3px solid var(--focus);
+            outline-offset: 2px;
+        }
+        .button-link { display: inline-flex; align-items: center; }
+        .button-danger {
+            border-color: #a32d26;
+            background: #a32d26;
+        }
+        .button-secondary {
+            border-color: var(--border);
+            color: var(--text);
+            background: var(--surface);
+        }
+        .toolbar, .month-nav, .calendar-filter {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+        }
+        .month-nav { justify-content: space-between; }
+        .month-nav a {
+            display: inline-flex;
+            align-items: center;
+            min-height: 44px;
+            padding: 8px 12px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            text-decoration: none;
+        }
+        .calendar-filter {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            align-items: end;
+        }
+        .calendar-filter label { display: grid; gap: 4px; }
+        table {
+            border-collapse: separate;
+            border-spacing: 8px;
+            width: 100%;
+            table-layout: fixed;
+        }
+        th, td {
+            border: 1px solid var(--border);
+            padding: 8px;
+            vertical-align: top;
+            background: var(--surface);
+        }
+        th { border: 0; background: transparent; }
+        td {
+            height: clamp(112px, 13vw, 168px);
+            width: 14.28%;
+            border-radius: 8px;
+        }
+        .calendar-day-link {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-width: 44px;
+            min-height: 44px;
+            border-radius: 999px;
+            font-weight: 700;
+            text-decoration: none;
+        }
+        .calendar-day-link:hover { background: #e5efe8; }
+        .calendar-items {
+            display: grid;
+            gap: 6px;
+            margin: 4px 0 0;
+            padding: 0;
+            list-style: none;
+        }
+        .calendar-items li {
+            padding: 5px 7px;
+            border-left: 3px solid var(--primary);
+            border-radius: 4px;
+            background: #eef4ef;
+            font-size: 0.86rem;
+        }
+        .calendar-items li[data-kind="schedule"] {
+            border-left-color: #6a3a7a;
+            background: #f5edf8;
+        }
+        .calendar-items li[data-kind="task"] {
+            border-left-color: #15508c;
+            background: #eaf3fb;
+        }
+        .calendar-more, .calendar-mobile-count {
+            display: inline-flex;
+            align-items: center;
+            min-height: 44px;
+            font-weight: 700;
+        }
+        .calendar-mobile-count { display: none; }
+        .calendar-item-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 8px;
+        }
+        .calendar-item-actions button,
+        .calendar-item-actions .button-link { min-height: 44px; }
+        .day-details, .cancelled-list {
+            margin-top: 20px;
+            padding: 16px;
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            background: var(--surface);
+        }
+        .day-details ul, .cancelled-list ul {
+            margin: 0;
+            padding-left: 20px;
+        }
+        dialog {
+            width: min(680px, calc(100% - 24px));
+            max-height: calc(100vh - 24px);
+            padding: 0;
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            background: var(--surface);
+        }
+        dialog::backdrop { background: rgb(24 35 27 / 55%); }
+        .dialog-content { padding: 20px; }
+        .dialog-content fieldset {
+            min-width: 0;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+        }
+        .dialog-actions {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: flex-end;
+            gap: 10px;
+            margin-top: 16px;
+        }
+        .form-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 12px;
+        }
+        .form-grid label { display: grid; gap: 4px; min-width: 0; }
+        .form-grid .full-width { grid-column: 1 / -1; }
+        .hidden { display: none !important; }
+        @media (max-width: 700px) {
+            body { padding: 12px; }
+            .toolbar, .month-nav { align-items: stretch; }
+            .toolbar > *, .month-nav a { flex: 1 1 130px; justify-content: center; }
+            .calendar-filter { grid-template-columns: minmax(0, 1fr); }
+            .calendar-filter button { width: 100%; }
+            table { border-spacing: 2px; }
+            th, td { padding: 3px; }
+            td { height: 92px; font-size: 0.78rem; }
+            .calendar-day-link { min-width: 36px; min-height: 36px; }
+            .calendar-items, .calendar-more { display: none; }
+            .calendar-mobile-count {
+                display: inline-flex;
+                justify-content: center;
+                width: 100%;
+                font-size: 0.78rem;
+                text-align: center;
+            }
+            .form-grid { grid-template-columns: minmax(0, 1fr); }
+            .dialog-actions button { flex: 1 1 130px; }
+        }
     </style>
 </head>
 <body>
     <h1>{{ project_name }}｜行事曆</h1>
-    <p><a href="{{ url_for('project_page', project_id=project_id) }}">回到專案</a></p>
-    <p><a href="{{ url_for('my_projects') }}">我的專案</a></p>
-    <form method="post" action="{{ url_for('logout') }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <button type="submit">登出</button>
-    </form>
+    <div class="toolbar">
+        <a class="button-link button-secondary"
+           href="{{ url_for('project_page', project_id=project_id) }}">回到專案</a>
+        <a class="button-link button-secondary"
+           href="{{ url_for('my_projects') }}">我的專案</a>
+        <button type="button" id="open-calendar-dialog">＋ 新增</button>
+        <form method="post" action="{{ url_for('logout') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit">登出</button>
+        </form>
+    </div>
 
-    <nav aria-label="月份切換">
+    <nav class="month-nav" aria-label="月份切換">
         <a href="{{ url_for('project_calendar', project_id=project_id,
                             month=previous_month, member_id=member_filter) }}">
             上個月
@@ -1039,7 +1279,8 @@ CALENDAR_PAGE = """
         </a>
     </nav>
 
-    <form method="get" action="{{ url_for('project_calendar', project_id=project_id) }}">
+    <form class="calendar-filter" method="get"
+          action="{{ url_for('project_calendar', project_id=project_id) }}">
         <input type="hidden" name="month" value="{{ month_value }}">
         {% if selected_day %}
             <input type="hidden" name="day" value="{{ selected_day.isoformat() }}">
@@ -1068,11 +1309,22 @@ CALENDAR_PAGE = """
     </p>
 
     {% macro show_item(item) %}
-        <li>
-            <strong>{{ item.label }}</strong>｜{{ item.title }}（{{ item.time_text }}）
-            {% if item.owner_name %}｜負責人：{{ item.owner_name }}{% endif %}
-            {% if item.status == '已完成' %}｜已完成{% endif %}
-        </li>
+        <strong>{{ item.label }}</strong>｜{{ item.title }}（{{ item.time_text }}）
+        {% if item.owner_name %}｜負責人：{{ item.owner_name }}{% endif %}
+        {% if item.status == '已完成' %}｜已完成{% endif %}
+    {% endmacro %}
+
+    {% macro day_link(calendar_date) %}
+        <a class="calendar-day-link"
+           href="{{ url_for('project_calendar',
+                            project_id=project_id,
+                            month=month_value,
+                            day=calendar_date.isoformat(),
+                            new_date=calendar_date.isoformat(),
+                            member_id=member_filter) }}"
+           aria-label="{{ calendar_date.isoformat() }} 的完整清單並新增項目">
+            {{ calendar_date.day }}
+        </a>
     {% endmacro %}
 
     <table>
@@ -1089,20 +1341,32 @@ CALENDAR_PAGE = """
                     {% for calendar_date in week %}
                         <td>
                             {% if calendar_date %}
-                                <a href="{{ url_for('project_calendar',
-                                                    project_id=project_id,
-                                                    month=month_value,
-                                                    day=calendar_date.isoformat(),
-                                                    member_id=member_filter) }}">
-                                    {{ calendar_date.day }}
-                                </a>
+                                {{ day_link(calendar_date) }}
                                 {% set day_items = events_by_day.get(calendar_date.isoformat(), []) %}
                                 {% if day_items %}
-                                    <ul>
-                                        {% for item in day_items %}
-                                            {{ show_item(item) }}
+                                    <ul class="calendar-items">
+                                        {% for item in day_items[:3] %}
+                                            <li data-kind="{{ item.kind }}">{{ show_item(item) }}</li>
                                         {% endfor %}
                                     </ul>
+                                    {% if day_items|length > 3 %}
+                                        <a class="calendar-more"
+                                           href="{{ url_for('project_calendar',
+                                                            project_id=project_id,
+                                                            month=month_value,
+                                                            day=calendar_date.isoformat(),
+                                                            member_id=member_filter) }}">
+                                            ＋{{ day_items|length - 3 }} 項
+                                        </a>
+                                    {% endif %}
+                                    <a class="calendar-mobile-count"
+                                       href="{{ url_for('project_calendar',
+                                                        project_id=project_id,
+                                                        month=month_value,
+                                                        day=calendar_date.isoformat(),
+                                                        member_id=member_filter) }}">
+                                        ＋{{ day_items|length }} 項
+                                    </a>
                                 {% endif %}
                             {% endif %}
                         </td>
@@ -1113,18 +1377,198 @@ CALENDAR_PAGE = """
     </table>
 
     {% if selected_day %}
-        <h2>{{ selected_day.isoformat() }} 的項目</h2>
-        {% set selected_items = events_by_day.get(selected_day.isoformat(), []) %}
-        {% if selected_items %}
+        <section class="day-details">
+            <h2>{{ selected_day.isoformat() }} 的項目</h2>
+            {% set selected_items = events_by_day.get(selected_day.isoformat(), []) %}
+            {% if selected_items %}
+                <ul>
+                    {% for item in selected_items %}
+                        <li data-kind="{{ item.kind }}">
+                            {{ show_item(item) }}
+                            <div class="calendar-item-actions">
+                                {% if item.kind == 'schedule' %}
+                                    {% if is_project_owner or item.created_by == current_member_id %}
+                                    <a class="button-link"
+                                       href="{{ url_for('project_calendar',
+                                                        project_id=project_id,
+                                                        month=month_value,
+                                                        day=selected_day.isoformat(),
+                                                        edit_kind='schedule',
+                                                        edit_id=item.id,
+                                                        member_id=member_filter) }}">編輯</a>
+                                    <form method="post"
+                                          action="{{ url_for('delete_calendar_item',
+                                                             project_id=project_id,
+                                                             kind='schedule',
+                                                             item_id=item.id) }}">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                        <input type="hidden" name="month" value="{{ month_value }}">
+                                        <input type="hidden" name="member_id" value="{{ member_filter }}">
+                                        <input type="hidden" name="day"
+                                               value="{{ selected_day.isoformat() if selected_day else '' }}">
+                                        <button class="button-danger" type="submit">刪除</button>
+                                    </form>
+                                    {% endif %}
+                                {% elif item.kind == 'task' %}
+                                    {% if is_project_owner or item.owner_id is none or item.owner_id == current_member_id %}
+                                    <a class="button-link"
+                                       href="{{ url_for('project_calendar',
+                                                        project_id=project_id,
+                                                        month=month_value,
+                                                        day=selected_day.isoformat(),
+                                                        edit_kind='task',
+                                                        edit_id=item.id,
+                                                        member_id=member_filter) }}">編輯</a>
+                                    <form method="post"
+                                          action="{{ url_for('cancel_calendar_task',
+                                                             project_id=project_id,
+                                                             task_id=item.id) }}">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                        <input type="hidden" name="month" value="{{ month_value }}">
+                                        <input type="hidden" name="member_id" value="{{ member_filter }}">
+                                        <input type="hidden" name="day"
+                                               value="{{ selected_day.isoformat() if selected_day else '' }}">
+                                        <button class="button-danger" type="submit">取消待辦</button>
+                                    </form>
+                                    {% endif %}
+                                {% endif %}
+                            </div>
+                        </li>
+                    {% endfor %}
+                </ul>
+            {% else %}
+                <p>當天沒有行事曆項目。</p>
+            {% endif %}
+        </section>
+    {% endif %}
+
+    {% if cancelled_tasks %}
+        <section class="cancelled-list">
+            <h2>已取消待辦</h2>
             <ul>
-                {% for item in selected_items %}
-                    {{ show_item(item) }}
+                {% for task in cancelled_tasks %}
+                    <li>
+                        {{ task.title }}｜{{ task.due_date }}
+                        {% if task.due_time %} {{ task.due_time }}{% endif %}
+                        {% if task.owner_name %}｜負責人：{{ task.owner_name }}{% endif %}
+                        <form method="post"
+                              action="{{ url_for('restore_calendar_task',
+                                                 project_id=project_id,
+                                                 task_id=task.id) }}">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="month" value="{{ month_value }}">
+                            <input type="hidden" name="member_id" value="{{ member_filter }}">
+                            <input type="hidden" name="day"
+                                   value="{{ selected_day.isoformat() if selected_day else '' }}">
+                            <button type="submit">復原</button>
+                        </form>
+                    </li>
                 {% endfor %}
             </ul>
-        {% else %}
-            <p>當天沒有行事曆項目。</p>
-        {% endif %}
+        </section>
     {% endif %}
+
+    <dialog id="calendar-item-dialog" {% if dialog_open %}open{% endif %}>
+        <form class="dialog-content"
+              method="post"
+              action="{{ url_for('save_calendar_item', project_id=project_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="month" value="{{ month_value }}">
+            <input type="hidden" name="member_id" value="{{ member_filter }}">
+            <input type="hidden" name="edit_kind" value="{{ edit_kind }}">
+            <input type="hidden" name="edit_id" value="{{ editing_item.id if editing_item else '' }}">
+
+            <h2>{{ '編輯項目' if editing_item else '新增項目' }}</h2>
+            <fieldset>
+                <legend>項目類型</legend>
+                <label><input type="radio" name="kind" value="schedule"
+                    {% if (editing_item and edit_kind == 'schedule') or
+                          (not editing_item and initial_kind != 'task') %}checked{% endif %}>
+                    行程</label>
+                <label><input type="radio" name="kind" value="task"
+                    {% if (editing_item and edit_kind == 'task') or
+                          (not editing_item and initial_kind == 'task') %}checked{% endif %}>
+                    待辦事項</label>
+            </fieldset>
+
+            <div class="form-grid">
+                <label class="full-width">名稱
+                    <input name="title" required maxlength="100"
+                           value="{{ editing_item.title if editing_item else '' }}">
+                </label>
+                <label>日期
+                    <input type="date" name="event_date" required
+                           value="{{ editing_item.event_date if edit_kind == 'schedule' and editing_item else
+                                    editing_item.due_date if edit_kind == 'task' and editing_item else
+                                    new_date }}">
+                </label>
+                <label id="all-day-field">
+                    <span>全天行程</span>
+                    <input type="checkbox" name="is_all_day" value="1"
+                           {% if not editing_item or editing_item.is_all_day %}checked{% endif %}>
+                </label>
+                <label id="start-field">開始時間
+                    <input type="time" name="starts_at"
+                           value="{{ editing_item.starts_at[11:16] if edit_kind == 'schedule' and editing_item and editing_item.starts_at else '' }}">
+                </label>
+                <label id="end-field">結束時間
+                    <input type="time" name="ends_at"
+                           value="{{ editing_item.ends_at[11:16] if edit_kind == 'schedule' and editing_item and editing_item.ends_at else '' }}">
+                </label>
+                <label id="due-time-field">截止時間（選填）
+                    <input type="time" name="due_time"
+                           value="{{ editing_item.due_time if edit_kind == 'task' and editing_item else '' }}">
+                </label>
+                <label id="owner-field">負責人（選填）
+                    <select name="owner_id">
+                        <option value="">待認領</option>
+                        {% for member in active_members %}
+                            <option value="{{ member.id }}"
+                                    {% if editing_item and edit_kind == 'task' and
+                                          editing_item.owner_id == member.id %}selected{% endif %}>
+                                {{ member.name }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </label>
+            </div>
+            <div class="dialog-actions">
+                <button type="button" class="button-secondary" id="close-calendar-dialog">取消</button>
+                <button type="submit">儲存</button>
+            </div>
+        </form>
+    </dialog>
+
+    <script>
+    (() => {
+        const dialog = document.getElementById("calendar-item-dialog");
+        const openButton = document.getElementById("open-calendar-dialog");
+        const closeButton = document.getElementById("close-calendar-dialog");
+        const kindInputs = dialog.querySelectorAll('input[name="kind"]');
+        const allDay = dialog.querySelector('input[name="is_all_day"]');
+        const allDayField = document.getElementById("all-day-field");
+        const startField = document.getElementById("start-field");
+        const endField = document.getElementById("end-field");
+        const dueTimeField = document.getElementById("due-time-field");
+        const ownerField = document.getElementById("owner-field");
+
+        const updateKind = () => {
+            const kind = dialog.querySelector('input[name="kind"]:checked')?.value;
+            const isSchedule = kind === "schedule";
+            allDayField.classList.toggle("hidden", !isSchedule);
+            startField.classList.toggle("hidden", !isSchedule || allDay.checked);
+            endField.classList.toggle("hidden", !isSchedule || allDay.checked);
+            dueTimeField.classList.toggle("hidden", isSchedule);
+            ownerField.classList.toggle("hidden", isSchedule);
+        };
+
+        openButton.addEventListener("click", () => dialog.showModal());
+        closeButton.addEventListener("click", () => dialog.close());
+        kindInputs.forEach(input => input.addEventListener("change", updateKind));
+        allDay.addEventListener("change", updateKind);
+        updateKind();
+    })();
+    </script>
 </body>
 </html>
 """
@@ -1286,12 +1730,14 @@ def load_project_tasks(db, project_id, selected_member_id):
                    AS completed
         FROM tasks
         WHERE project_id = ?
+            AND status != '已取消'
         """,
         (project_id,),
     ).fetchone()
 
     task_query = """
-        SELECT tasks.id, tasks.title, tasks.due_date, tasks.status,
+        SELECT tasks.id, tasks.title, tasks.due_date, tasks.due_time,
+               tasks.status,
                tasks.owner_id, tasks.reviewer_id, tasks.submission_url,
                tasks.return_reason,
                members.name AS owner_name, reviewers.name AS reviewer_name
@@ -1299,6 +1745,7 @@ def load_project_tasks(db, project_id, selected_member_id):
         LEFT JOIN members ON members.id = tasks.owner_id
         LEFT JOIN members AS reviewers ON reviewers.id = tasks.reviewer_id
         WHERE tasks.project_id = ?
+            AND tasks.status != '已取消'
     """
     task_params = [project_id]
     if selected_member_id is not None:
@@ -1684,6 +2131,9 @@ def project_page(project_id):
         if request.method == "POST":
             title = request.form.get("task_title", "").strip()
             due_date = request.form.get("due_date", "").strip()
+            due_time = parse_optional_calendar_time(
+                request.form.get("due_time", "")
+            )
 
             try:
                 due_date = date.fromisoformat(due_date).isoformat()
@@ -1696,10 +2146,10 @@ def project_page(project_id):
             if task_error is None:
                 db.execute(
                     """
-                    INSERT INTO tasks (project_id, title, due_date)
-                    VALUES (?, ?, ?)
+                    INSERT INTO tasks (project_id, title, due_date, due_time)
+                    VALUES (?, ?, ?, ?)
                     """,
-                    (project_id, title, due_date),
+                    (project_id, title, due_date, due_time),
                 )
                 # 存好後重新開啟專案頁，重新整理也只會讀取清單。
                 return redirect(url_for("project_page", project_id=project_id))
@@ -1838,19 +2288,73 @@ def resolve_calendar_member(db, project_id, member_value):
     return member_id
 
 
+def parse_calendar_item_date(value):
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        abort(400, description="請選擇有效日期。")
+
+
+def parse_optional_calendar_time(value):
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        parsed = datetime.strptime(value, "%H:%M")
+    except ValueError:
+        abort(400, description="請輸入有效時間。")
+    return parsed.strftime("%H:%M")
+
+
+def validate_calendar_owner(db, project_id, owner_value):
+    owner_value = owner_value.strip()
+    if not owner_value:
+        return None
+    try:
+        owner_id = int(owner_value)
+    except ValueError:
+        abort(400, description="請選擇有效的負責人。")
+    owner = db.execute(
+        """
+        SELECT member_id FROM project_memberships
+        WHERE project_id = ? AND member_id = ?
+        """,
+        (project_id, owner_id),
+    ).fetchone()
+    if owner is None:
+        abort(400, description="負責人必須已加入目前專案。")
+    return owner_id
+
+
+def calendar_can_manage_event(db, project_id, membership, event):
+    if membership[1] == "owner":
+        return True
+    return event["created_by"] == membership[0]
+
+
+def calendar_can_manage_task(db, project_id, membership, task):
+    if membership[1] == "owner":
+        return True
+    if task["owner_id"] is None:
+        return True
+    return task["owner_id"] == membership[0]
+
+
 def load_calendar_events(db, project_id, month_start, month_end, member_id):
     task_query = """
-        SELECT tasks.id, tasks.title, tasks.due_date, tasks.status,
+        SELECT tasks.id, tasks.title, tasks.due_date, tasks.due_time,
+               tasks.status,
                tasks.owner_id, members.name AS owner_name
         FROM tasks
         LEFT JOIN members ON members.id = tasks.owner_id
         WHERE tasks.project_id = ?
+            AND tasks.status != '已取消'
             AND tasks.due_date >= ?
             AND tasks.due_date < ?
     """
     task_params = [project_id, month_start.isoformat(), month_end.isoformat()]
     if member_id is not None:
-        task_query += " AND tasks.owner_id = ?"
+        task_query += " AND (tasks.owner_id = ? OR tasks.owner_id IS NULL)"
         task_params.append(member_id)
     task_query += " ORDER BY tasks.due_date, tasks.id"
     task_rows = db.execute(task_query, task_params).fetchall()
@@ -1893,10 +2397,58 @@ def load_calendar_events(db, project_id, month_start, month_end, member_id):
             "date": date.fromisoformat(task["due_date"]),
             "label": "任務截止",
             "title": task["title"],
-            "time_text": "全天",
+            "time_text": task["due_time"] or "日期",
             "status": task["status"],
+            "owner_id": task["owner_id"],
             "owner_name": task["owner_name"],
-            "sort_time": "",
+            "sort_time": task["due_time"] or "",
+        })
+
+    event_query = """
+        SELECT calendar_events.id, calendar_events.title,
+               calendar_events.event_date, calendar_events.is_all_day,
+               calendar_events.starts_at, calendar_events.ends_at,
+               calendar_events.created_by
+        FROM calendar_events
+        WHERE calendar_events.project_id = ?
+            AND calendar_events.event_date >= ?
+            AND calendar_events.event_date < ?
+    """
+    event_params = [
+        project_id,
+        month_start.isoformat(),
+        month_end.isoformat(),
+    ]
+    event_query += " ORDER BY calendar_events.event_date, calendar_events.starts_at, calendar_events.id"
+    event_rows = db.execute(event_query, event_params).fetchall()
+
+    for event in event_rows:
+        event_date = date.fromisoformat(event["event_date"])
+        if event["is_all_day"]:
+            time_text = "全天"
+            sort_time = ""
+        else:
+            start = datetime.fromisoformat(event["starts_at"])
+            end = datetime.fromisoformat(event["ends_at"])
+            time_text = (
+                f"{start:%H:%M}–{end:%H:%M}"
+                if start.date() == end.date()
+                else f"{start:%m-%d %H:%M}–{end:%m-%d %H:%M}"
+            )
+            sort_time = event["starts_at"]
+        events.append({
+            "kind": "schedule",
+            "id": event["id"],
+            "date": event_date,
+            "label": "行程",
+            "title": event["title"],
+            "time_text": time_text,
+            "status": "",
+            "owner_name": "",
+            "sort_time": sort_time,
+            "created_by": event["created_by"],
+            "starts_at": start if not event["is_all_day"] else None,
+            "ends_at": end if not event["is_all_day"] else None,
         })
 
     for meeting in meeting_rows:
@@ -1930,6 +2482,24 @@ def load_calendar_events(db, project_id, month_start, month_end, member_id):
         )
     )
     return events
+
+
+def load_cancelled_tasks(db, project_id, member_id):
+    query = """
+        SELECT tasks.id, tasks.title, tasks.due_date, tasks.due_time,
+               tasks.status, tasks.owner_id, tasks.previous_status,
+               members.name AS owner_name
+        FROM tasks
+        LEFT JOIN members ON members.id = tasks.owner_id
+        WHERE tasks.project_id = ?
+            AND tasks.status = '已取消'
+    """
+    params = [project_id]
+    if member_id is not None:
+        query += " AND (tasks.owner_id = ? OR tasks.owner_id IS NULL)"
+        params.append(member_id)
+    query += " ORDER BY tasks.due_date, tasks.due_time, tasks.id"
+    return db.execute(query, params).fetchall()
 
 
 def escape_ical_text(value):
@@ -1991,17 +2561,58 @@ def make_ical_calendar(project_name, project_id, month_value, events):
                 description += f"；負責人：{event['owner_name']}"
             if event["status"] == "已完成":
                 summary = f"已完成｜{summary}"
-            lines.extend([
-                "BEGIN:VEVENT",
-                f"UID:task-{project_id}-{event['id']}@group-relay",
-                f"DTSTAMP:{timestamp}",
-                f"DTSTART;VALUE=DATE:{due_date:%Y%m%d}",
-                f"DTEND;VALUE=DATE:{(due_date + timedelta(days=1)):%Y%m%d}",
-                f"SUMMARY:{escape_ical_text(summary)}",
-                f"DESCRIPTION:{escape_ical_text(description)}",
-                "CATEGORIES:任務截止",
-                "END:VEVENT",
-            ])
+            if event["sort_time"]:
+                start = datetime.combine(
+                    due_date,
+                    datetime.strptime(event["sort_time"], "%H:%M").time(),
+                )
+                lines.extend([
+                    "BEGIN:VEVENT",
+                    f"UID:task-{project_id}-{event['id']}@group-relay",
+                    f"DTSTAMP:{timestamp}",
+                    f"DTSTART;TZID=Asia/Taipei:{start:%Y%m%dT%H%M%S}",
+                    f"DTEND;TZID=Asia/Taipei:{(start + timedelta(minutes=30)):%Y%m%dT%H%M%S}",
+                    f"SUMMARY:{escape_ical_text(summary)}",
+                    f"DESCRIPTION:{escape_ical_text(description)}",
+                    "CATEGORIES:任務截止",
+                    "END:VEVENT",
+                ])
+            else:
+                lines.extend([
+                    "BEGIN:VEVENT",
+                    f"UID:task-{project_id}-{event['id']}@group-relay",
+                    f"DTSTAMP:{timestamp}",
+                    f"DTSTART;VALUE=DATE:{due_date:%Y%m%d}",
+                    f"DTEND;VALUE=DATE:{(due_date + timedelta(days=1)):%Y%m%d}",
+                    f"SUMMARY:{escape_ical_text(summary)}",
+                    f"DESCRIPTION:{escape_ical_text(description)}",
+                    "CATEGORIES:任務截止",
+                    "END:VEVENT",
+                ])
+        elif event["kind"] == "schedule":
+            if event["sort_time"]:
+                lines.extend([
+                    "BEGIN:VEVENT",
+                    f"UID:schedule-{project_id}-{event['id']}@group-relay",
+                    f"DTSTAMP:{timestamp}",
+                    f"DTSTART;TZID=Asia/Taipei:{event['starts_at']:%Y%m%dT%H%M%S}",
+                    f"DTEND;TZID=Asia/Taipei:{event['ends_at']:%Y%m%dT%H%M%S}",
+                    f"SUMMARY:{escape_ical_text(event['title'])}",
+                    "CATEGORIES:行程",
+                    "END:VEVENT",
+                ])
+            else:
+                due_date = event["date"]
+                lines.extend([
+                    "BEGIN:VEVENT",
+                    f"UID:schedule-{project_id}-{event['id']}@group-relay",
+                    f"DTSTAMP:{timestamp}",
+                    f"DTSTART;VALUE=DATE:{due_date:%Y%m%d}",
+                    f"DTEND;VALUE=DATE:{(due_date + timedelta(days=1)):%Y%m%d}",
+                    f"SUMMARY:{escape_ical_text(event['title'])}",
+                    "CATEGORIES:行程",
+                    "END:VEVENT",
+                ])
         else:
             lines.extend([
                 "BEGIN:VEVENT",
@@ -2045,6 +2656,9 @@ def project_calendar(project_id):
         if project is None:
             abort(404)
         require_project_membership(db, project_id)
+        membership = get_project_membership(
+            db, project_id, session["user_id"]
+        )
 
         members = db.execute(
             """
@@ -2061,6 +2675,72 @@ def project_calendar(project_id):
         events = load_calendar_events(
             db, project_id, month_start, month_end, selected_member_id
         )
+        cancelled_tasks = load_cancelled_tasks(
+            db, project_id, selected_member_id
+        )
+
+        editing_item = None
+        edit_kind = request.args.get("edit_kind", "")
+        edit_id = request.args.get("edit_id", type=int)
+        if edit_kind in ("schedule", "task") and edit_id is not None:
+            if edit_kind == "schedule":
+                editing_item = db.execute(
+                    """
+                    SELECT id, title, event_date, is_all_day,
+                           starts_at, ends_at, created_by
+                    FROM calendar_events
+                    WHERE id = ? AND project_id = ?
+                    """,
+                    (edit_id, project_id),
+                ).fetchone()
+                if editing_item is None:
+                    abort(404)
+                if not calendar_can_manage_event(
+                    db, project_id, membership, editing_item
+                ):
+                    abort(403)
+            else:
+                editing_item = db.execute(
+                    """
+                    SELECT id, title, due_date, due_time, status,
+                           owner_id, submission_url, reviewer_id,
+                           previous_status
+                    FROM tasks
+                    WHERE id = ? AND project_id = ? AND status != '已取消'
+                    """,
+                    (edit_id, project_id),
+                ).fetchone()
+                if editing_item is None:
+                    abort(404)
+                if not calendar_can_manage_task(
+                    db, project_id, membership, editing_item
+                ):
+                    abort(403)
+
+        new_date = request.args.get("new_date", "").strip()
+        if new_date:
+            new_date = parse_calendar_item_date(new_date)
+            if date.fromisoformat(new_date).strftime("%Y-%m") != month_value:
+                abort(400, description="新增日期必須在目前月份。")
+        elif request.args.get("open_new") == "1":
+            new_date = (
+                date.today().isoformat()
+                if date.today().strftime("%Y-%m") == month_value
+                else month_start.isoformat()
+            )
+
+        active_members = db.execute(
+            """
+            SELECT members.id, members.name
+            FROM project_memberships
+            JOIN members
+                ON members.id = project_memberships.member_id
+                AND members.project_id = project_memberships.project_id
+            WHERE project_memberships.project_id = ?
+            ORDER BY members.id
+            """,
+            (project_id,),
+        ).fetchall()
 
     events_by_day = {}
     for event in events:
@@ -2091,7 +2771,303 @@ def project_calendar(project_id):
         selected_day=selected_day,
         calendar_weeks=calendar_weeks,
         events_by_day=events_by_day,
+        active_members=active_members,
+        current_member_id=membership[0],
+        is_project_owner=membership[1] == "owner",
+        cancelled_tasks=cancelled_tasks,
+        editing_item=editing_item,
+        edit_kind=edit_kind,
+        dialog_open=bool(editing_item or new_date),
+        new_date=new_date or month_start.isoformat(),
+        initial_kind=request.args.get("kind", "schedule"),
     )
+
+
+def redirect_to_calendar(project_id, month, member_id, day=None):
+    return redirect(
+        url_for(
+            "project_calendar",
+            project_id=project_id,
+            month=month,
+            member_id=member_id or None,
+            day=day,
+        )
+    )
+
+
+@app.post("/projects/<int:project_id>/calendar/items")
+@login_required
+def save_calendar_item(project_id):
+    kind = request.form.get("kind", "")
+    edit_kind = request.form.get("edit_kind", "")
+    edit_id = request.form.get("edit_id", type=int)
+    title = request.form.get("title", "").strip()
+    event_date = parse_calendar_item_date(
+        request.form.get("event_date", "").strip()
+    )
+    month = event_date[:7]
+    member_id = request.form.get("member_id", "").strip()
+
+    if kind not in ("schedule", "task"):
+        abort(400, description="請選擇行程或待辦事項。")
+    if not 1 <= len(title) <= 100:
+        abort(400, description="名稱請輸入 1 到 100 字。")
+
+    with closing(connect_db()) as db, db:
+        membership = require_project_membership(db, project_id)
+        now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+        if kind == "schedule":
+            is_all_day = request.form.get("is_all_day") == "1"
+            starts_at = None
+            ends_at = None
+            if not is_all_day:
+                start_time = parse_optional_calendar_time(
+                    request.form.get("starts_at", "")
+                )
+                end_time = parse_optional_calendar_time(
+                    request.form.get("ends_at", "")
+                )
+                if start_time is None or end_time is None:
+                    abort(400, description="非全天行程必須填寫開始與結束時間。")
+                starts_at = f"{event_date}T{start_time}:00"
+                ends_at = f"{event_date}T{end_time}:00"
+                if datetime.fromisoformat(ends_at) <= datetime.fromisoformat(starts_at):
+                    abort(400, description="結束時間必須晚於開始時間。")
+
+            if edit_kind == "schedule" and edit_id is not None:
+                existing = db.execute(
+                    """
+                    SELECT id, created_by
+                    FROM calendar_events
+                    WHERE id = ? AND project_id = ?
+                    """,
+                    (edit_id, project_id),
+                ).fetchone()
+                if existing is None:
+                    abort(404)
+                if not calendar_can_manage_event(
+                    db, project_id, membership, existing
+                ):
+                    abort(403)
+                db.execute(
+                    """
+                    UPDATE calendar_events
+                    SET title = ?, event_date = ?, is_all_day = ?,
+                        starts_at = ?, ends_at = ?, updated_at = ?
+                    WHERE id = ? AND project_id = ?
+                    """,
+                    (
+                        title,
+                        event_date,
+                        1 if is_all_day else 0,
+                        starts_at,
+                        ends_at,
+                        now,
+                        edit_id,
+                        project_id,
+                    ),
+                )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO calendar_events
+                        (project_id, title, event_date, is_all_day,
+                         starts_at, ends_at, created_by, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        project_id,
+                        title,
+                        event_date,
+                        1 if is_all_day else 0,
+                        starts_at,
+                        ends_at,
+                        membership[0],
+                        now,
+                        now,
+                    ),
+                )
+        else:
+            due_time = parse_optional_calendar_time(
+                request.form.get("due_time", "")
+            )
+            owner_id = validate_calendar_owner(
+                db, project_id, request.form.get("owner_id", "")
+            )
+
+            if edit_kind == "task" and edit_id is not None:
+                existing = db.execute(
+                    """
+                    SELECT id, status, owner_id, submission_url, reviewer_id
+                    FROM tasks
+                    WHERE id = ? AND project_id = ? AND status != '已取消'
+                    """,
+                    (edit_id, project_id),
+                ).fetchone()
+                if existing is None:
+                    abort(404)
+                if not calendar_can_manage_task(
+                    db, project_id, membership, existing
+                ):
+                    abort(403)
+                if owner_id != existing["owner_id"]:
+                    if (
+                        existing["submission_url"] is not None
+                        or existing["reviewer_id"] is not None
+                        or existing["status"] not in ("待認領", "進行中")
+                    ):
+                        abort(
+                            400,
+                            description="已有交件紀錄的待辦不能更改負責人。",
+                        )
+                    status = "進行中" if owner_id is not None else "待認領"
+                else:
+                    status = existing["status"]
+                db.execute(
+                    """
+                    UPDATE tasks
+                    SET title = ?, due_date = ?, due_time = ?,
+                        owner_id = ?, status = ?
+                    WHERE id = ? AND project_id = ?
+                    """,
+                    (
+                        title,
+                        event_date,
+                        due_time,
+                        owner_id,
+                        status,
+                        edit_id,
+                        project_id,
+                    ),
+                )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO tasks
+                        (project_id, title, due_date, due_time, owner_id,
+                         status)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        project_id,
+                        title,
+                        event_date,
+                        due_time,
+                        owner_id,
+                        "進行中" if owner_id is not None else "待認領",
+                    ),
+                )
+
+    return redirect_to_calendar(project_id, month, member_id, event_date)
+
+
+@app.post("/projects/<int:project_id>/calendar/items/<kind>/<int:item_id>")
+@login_required
+def delete_calendar_item(project_id, kind, item_id):
+    month = request.form.get("month", "").strip()
+    member_id = request.form.get("member_id", "").strip()
+    day = request.form.get("day", "").strip() or None
+    if kind != "schedule":
+        abort(404)
+
+    with closing(connect_db()) as db, db:
+        membership = require_project_membership(db, project_id)
+        item = db.execute(
+            """
+            SELECT id, created_by
+            FROM calendar_events
+            WHERE id = ? AND project_id = ?
+            """,
+            (item_id, project_id),
+        ).fetchone()
+        if item is None:
+            abort(404)
+        if not calendar_can_manage_event(db, project_id, membership, item):
+            abort(403)
+        db.execute(
+            "DELETE FROM calendar_events WHERE id = ? AND project_id = ?",
+            (item_id, project_id),
+        )
+
+    return redirect_to_calendar(project_id, month, member_id, day)
+
+
+@app.post("/projects/<int:project_id>/calendar/tasks/<int:task_id>/cancel")
+@login_required
+def cancel_calendar_task(project_id, task_id):
+    month = request.form.get("month", "").strip()
+    member_id = request.form.get("member_id", "").strip()
+    day = request.form.get("day", "").strip() or None
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+    with closing(connect_db()) as db, db:
+        membership = require_project_membership(db, project_id)
+        task = db.execute(
+            """
+            SELECT id, status, owner_id, previous_status
+            FROM tasks
+            WHERE id = ? AND project_id = ? AND status != '已取消'
+            """,
+            (task_id, project_id),
+        ).fetchone()
+        if task is None:
+            abort(404)
+        if not calendar_can_manage_task(db, project_id, membership, task):
+            abort(403)
+        db.execute(
+            """
+            UPDATE tasks
+            SET status = '已取消', previous_status = ?,
+                cancelled_at = ?, cancelled_by = ?
+            WHERE id = ? AND project_id = ?
+            """,
+            (
+                task["status"],
+                now,
+                membership[0],
+                task_id,
+                project_id,
+            ),
+        )
+
+    return redirect_to_calendar(project_id, month, member_id, day)
+
+
+@app.post("/projects/<int:project_id>/calendar/tasks/<int:task_id>/restore")
+@login_required
+def restore_calendar_task(project_id, task_id):
+    month = request.form.get("month", "").strip()
+    member_id = request.form.get("member_id", "").strip()
+    day = request.form.get("day", "").strip() or None
+
+    with closing(connect_db()) as db, db:
+        membership = require_project_membership(db, project_id)
+        task = db.execute(
+            """
+            SELECT id, status, owner_id, previous_status
+            FROM tasks
+            WHERE id = ? AND project_id = ? AND status = '已取消'
+            """,
+            (task_id, project_id),
+        ).fetchone()
+        if task is None:
+            abort(404)
+        if not calendar_can_manage_task(db, project_id, membership, task):
+            abort(403)
+        if task["previous_status"] is None:
+            abort(409, description="這筆待辦沒有可復原的狀態。")
+        db.execute(
+            """
+            UPDATE tasks
+            SET status = ?, previous_status = NULL,
+                cancelled_at = NULL, cancelled_by = NULL
+            WHERE id = ? AND project_id = ?
+            """,
+            (task["previous_status"], task_id, project_id),
+        )
+
+    return redirect_to_calendar(project_id, month, member_id, day)
 
 
 @app.get("/projects/<int:project_id>/calendar.ics")

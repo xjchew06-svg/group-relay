@@ -40,6 +40,7 @@ class PostgresIntegrationTests(unittest.TestCase):
             initialize_postgres(cls.database_url, schema_path)
 
             table_names = (
+                "calendar_events",
                 "project_invitations",
                 "project_memberships",
                 "meeting_responses",
@@ -85,6 +86,7 @@ class PostgresIntegrationTests(unittest.TestCase):
                 db.execute(
                     """
                     TRUNCATE TABLE
+                        calendar_events,
                         project_invitations,
                         project_memberships,
                         meeting_responses,

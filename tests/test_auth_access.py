@@ -102,6 +102,272 @@ class AuthAccessTests(unittest.TestCase):
             follow_redirects=True,
         )
 
+    def create_project(self, client, project_name, members):
+        response = client.post(
+            "/projects/new",
+            data={
+                "csrf_token": self.csrf_token(client, "/projects/new"),
+                "project_name": project_name,
+                "count": str(len(members)),
+                "owner_member_index": "0",
+                "member_name": members,
+                "group": [""] * len(members),
+                "skills": [""] * len(members),
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        project_path = response.headers["Location"]
+        return project_path, int(project_path.rsplit("/", 1)[1])
+
+    def test_calendar_item_crud_and_task_sharing(self):
+        app = self.module.app
+        alice = app.test_client()
+        self.assertEqual(self.register(alice, "calendar-alice").status_code, 200)
+        project_path, project_id = self.create_project(
+            alice,
+            "Calendar Items",
+            ["Alice", "Bob"],
+        )
+        calendar_path = f"{project_path}/calendar"
+
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            bob_member_id = db.execute(
+                "SELECT id FROM members WHERE project_id = ? AND name = 'Bob'",
+                (project_id,),
+            ).fetchone()[0]
+            alice_member_id = db.execute(
+                "SELECT id FROM members WHERE project_id = ? AND name = 'Alice'",
+                (project_id,),
+            ).fetchone()[0]
+
+        invitation_response = alice.post(
+            f"/projects/{project_id}/invitations",
+            data={
+                "csrf_token": self.csrf_token(alice, project_path),
+                "member_id": str(bob_member_id),
+            },
+            follow_redirects=True,
+        )
+        invitation_match = re.search(
+            r"/invites/([A-Za-z0-9_-]+)",
+            invitation_response.get_data(as_text=True),
+        )
+        self.assertIsNotNone(invitation_match)
+        invitation_path = f"/invites/{invitation_match.group(1)}"
+
+        bob = app.test_client()
+        self.assertEqual(self.register(bob, "calendar-bob").status_code, 200)
+        bob.get(invitation_path)
+        accept_response = bob.post(
+            invitation_path,
+            data={
+                "csrf_token": re.search(
+                    r'name="csrf_token" value="([^"]+)"',
+                    bob.get(invitation_path).get_data(as_text=True),
+                ).group(1)
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(accept_response.status_code, 200)
+
+        alice_csrf = self.csrf_token(alice, calendar_path)
+        create_schedule = alice.post(
+            f"{project_path}/calendar/items",
+            data={
+                "csrf_token": alice_csrf,
+                "kind": "schedule",
+                "title": "Calendar schedule",
+                "event_date": "2027-02-10",
+                "is_all_day": "1",
+                "month": "2027-02",
+                "member_id": "",
+            },
+        )
+        self.assertEqual(create_schedule.status_code, 302)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            schedule_id = db.execute(
+                """
+                SELECT id FROM calendar_events
+                WHERE project_id = ? AND title = 'Calendar schedule'
+                """,
+                (project_id,),
+            ).fetchone()[0]
+
+        bob_csrf = self.csrf_token(bob, calendar_path)
+        self.assertEqual(
+            bob.post(
+                f"{project_path}/calendar/items/schedule/{schedule_id}",
+                data={
+                    "csrf_token": bob_csrf,
+                    "month": "2027-02",
+                    "member_id": "",
+                },
+            ).status_code,
+            403,
+        )
+
+        edit_schedule = alice.post(
+            f"{project_path}/calendar/items",
+            data={
+                "csrf_token": alice_csrf,
+                "kind": "schedule",
+                "edit_kind": "schedule",
+                "edit_id": str(schedule_id),
+                "title": "Edited schedule",
+                "event_date": "2027-02-11",
+                "starts_at": "09:00",
+                "ends_at": "10:30",
+                "month": "2027-02",
+                "member_id": "",
+            },
+        )
+        self.assertEqual(edit_schedule.status_code, 302)
+        calendar_html = alice.get(
+            f"{calendar_path}?month=2027-02&member_id="
+        ).get_data(as_text=True)
+        self.assertIn("Edited schedule", calendar_html)
+        self.assertIn("09:00–10:30", calendar_html)
+
+        create_task = alice.post(
+            f"{project_path}/calendar/items",
+            data={
+                "csrf_token": alice_csrf,
+                "kind": "task",
+                "title": "Shared calendar todo",
+                "event_date": "2027-02-12",
+                "due_time": "14:30",
+                "owner_id": "",
+                "month": "2027-02",
+                "member_id": "",
+            },
+        )
+        self.assertEqual(create_task.status_code, 302)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            task_id = db.execute(
+                """
+                SELECT id FROM tasks
+                WHERE project_id = ? AND title = 'Shared calendar todo'
+                """,
+                (project_id,),
+            ).fetchone()[0]
+
+        task_page_html = alice.get(f"{project_path}/tasks").get_data(
+            as_text=True
+        )
+        self.assertIn("Shared calendar todo", task_page_html)
+        self.assertIn("14:30", task_page_html)
+
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
+            db.execute(
+                """
+                INSERT INTO tasks (project_id, title, due_date)
+                VALUES (?, 'Legacy date-only todo', '2027-02-14')
+                """,
+                (project_id,),
+            )
+        legacy_calendar_html = alice.get(
+            f"{calendar_path}?month=2027-02"
+        ).get_data(as_text=True)
+        self.assertIn("Legacy date-only todo", legacy_calendar_html)
+        self.assertIn("日期", legacy_calendar_html)
+
+        edit_task = alice.post(
+            f"{project_path}/calendar/items",
+            data={
+                "csrf_token": alice_csrf,
+                "kind": "task",
+                "edit_kind": "task",
+                "edit_id": str(task_id),
+                "title": "Edited shared todo",
+                "event_date": "2027-02-13",
+                "due_time": "15:45",
+                "owner_id": str(bob_member_id),
+                "month": "2027-02",
+                "member_id": "",
+            },
+        )
+        self.assertEqual(edit_task.status_code, 302)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            task = db.execute(
+                "SELECT title, due_date, due_time, owner_id, status FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+        self.assertEqual(task, ("Edited shared todo", "2027-02-13", "15:45", bob_member_id, "進行中"))
+
+        cancel_task = bob.post(
+            f"{project_path}/calendar/tasks/{task_id}/cancel",
+            data={
+                "csrf_token": bob_csrf,
+                "month": "2027-02",
+                "member_id": "",
+            },
+        )
+        self.assertEqual(cancel_task.status_code, 302)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            cancelled = db.execute(
+                "SELECT status, previous_status FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+        self.assertEqual(cancelled, ("已取消", "進行中"))
+
+        restore_task = bob.post(
+            f"{project_path}/calendar/tasks/{task_id}/restore",
+            data={
+                "csrf_token": bob_csrf,
+                "month": "2027-02",
+                "member_id": "",
+            },
+        )
+        self.assertEqual(restore_task.status_code, 302)
+
+        submit_task = bob.post(
+            f"/tasks/{task_id}/submit",
+            data={
+                "csrf_token": bob_csrf,
+                "reviewer_id": str(alice_member_id),
+                "submission_url": "https://example.test/calendar-todo",
+            },
+        )
+        self.assertEqual(submit_task.status_code, 302)
+        cancel_with_history = bob.post(
+            f"{project_path}/calendar/tasks/{task_id}/cancel",
+            data={
+                "csrf_token": bob_csrf,
+                "month": "2027-02",
+                "member_id": "",
+            },
+        )
+        self.assertEqual(cancel_with_history.status_code, 302)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            preserved = db.execute(
+                """
+                SELECT status, previous_status, submission_url
+                FROM tasks WHERE id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+        self.assertEqual(
+            preserved,
+            ("已取消", "待確認", "https://example.test/calendar-todo"),
+        )
+
+        delete_schedule = alice.post(
+            f"{project_path}/calendar/items/schedule/{schedule_id}",
+            data={
+                "csrf_token": alice_csrf,
+                "month": "2027-02",
+                "member_id": "",
+            },
+        )
+        self.assertEqual(delete_schedule.status_code, 302)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            self.assertIsNone(
+                db.execute(
+                    "SELECT id FROM calendar_events WHERE id = ?",
+                    (schedule_id,),
+                ).fetchone()
+            )
+
     def test_invitation_and_project_access_boundaries(self):
         app = self.module.app
         anonymous = app.test_client()
