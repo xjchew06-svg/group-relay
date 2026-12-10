@@ -4,8 +4,11 @@ import os
 import re
 import sys
 import unittest
+from uuid import uuid4
 from contextlib import closing
 from pathlib import Path
+
+from werkzeug.security import generate_password_hash
 
 from database import connect_database, initialize_postgres
 
@@ -15,6 +18,118 @@ from database import connect_database, initialize_postgres
     "需要設定 TEST_DATABASE_URL 才會執行 PostgreSQL 整合測試。",
 )
 class PostgresIntegrationTests(unittest.TestCase):
+    @classmethod
+    def unique_username(cls, prefix):
+        return f"{prefix}-{uuid4().hex}"
+
+    @classmethod
+    def cleanup_test_resources(cls):
+        if not hasattr(cls, "database_url"):
+            return
+        project_ids = list(cls.created_project_ids)
+        usernames = list(cls.created_usernames)
+        if not project_ids and not usernames:
+            return
+
+        with closing(
+            connect_database(cls.database_url, Path("unused.db"))
+        ) as db, db:
+            def table_exists(table_name):
+                return db.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM information_schema.tables
+                        WHERE table_schema = current_schema()
+                            AND table_name = ?
+                    )
+                    """,
+                    (table_name,),
+                ).fetchone()[0]
+
+            for project_id in project_ids:
+                if (
+                    table_exists("meeting_responses")
+                    and table_exists("meeting_slots")
+                    and table_exists("meetings")
+                ):
+                    db.execute(
+                        """
+                        DELETE FROM meeting_responses
+                        WHERE slot_id IN (
+                            SELECT meeting_slots.id
+                            FROM meeting_slots
+                            JOIN meetings ON meetings.id = meeting_slots.meeting_id
+                            WHERE meetings.project_id = ?
+                        )
+                        """,
+                        (project_id,),
+                    )
+                if table_exists("meeting_participants") and table_exists("meetings"):
+                    db.execute(
+                        """
+                        DELETE FROM meeting_participants
+                        WHERE meeting_id IN (
+                            SELECT id FROM meetings WHERE project_id = ?
+                        )
+                        """,
+                        (project_id,),
+                    )
+                if table_exists("meeting_slots") and table_exists("meetings"):
+                    db.execute(
+                        """
+                        DELETE FROM meeting_slots
+                        WHERE meeting_id IN (
+                            SELECT id FROM meetings WHERE project_id = ?
+                        )
+                        """,
+                        (project_id,),
+                    )
+                if table_exists("meetings"):
+                    db.execute(
+                        "DELETE FROM meetings WHERE project_id = ?",
+                        (project_id,),
+                    )
+                if table_exists("project_invitations"):
+                    db.execute(
+                        "DELETE FROM project_invitations WHERE project_id = ?",
+                        (project_id,),
+                    )
+                if table_exists("project_memberships"):
+                    db.execute(
+                        "DELETE FROM project_memberships WHERE project_id = ?",
+                        (project_id,),
+                    )
+                if table_exists("calendar_events"):
+                    db.execute(
+                        "DELETE FROM calendar_events WHERE project_id = ?",
+                        (project_id,),
+                    )
+                if table_exists("tasks"):
+                    db.execute(
+                        "DELETE FROM tasks WHERE project_id = ?",
+                        (project_id,),
+                    )
+                if table_exists("members"):
+                    db.execute(
+                        "DELETE FROM members WHERE project_id = ?",
+                        (project_id,),
+                    )
+                if table_exists("projects"):
+                    db.execute(
+                        "DELETE FROM projects WHERE id = ?",
+                        (project_id,),
+                    )
+            if usernames and table_exists("users"):
+                placeholders = ", ".join(["?"] * len(usernames))
+                db.execute(
+                    f"DELETE FROM users WHERE username IN ({placeholders})",
+                    usernames,
+                )
+
+        cls.created_project_ids.clear()
+        cls.created_usernames.clear()
+
     @classmethod
     def restore_environment(cls):
         if cls.previous_database_url is None:
@@ -28,6 +143,8 @@ class PostgresIntegrationTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls.created_project_ids = []
+        cls.created_usernames = []
         cls.database_url = os.environ["TEST_DATABASE_URL"]
         cls.previous_database_url = os.environ.get("DATABASE_URL")
         cls.previous_secret_key = os.environ.get("SECRET_KEY")
@@ -37,33 +154,130 @@ class PostgresIntegrationTests(unittest.TestCase):
         app_path = Path(__file__).resolve().parents[1] / "app.py"
         schema_path = app_path.with_name("schema_postgres.sql")
         try:
-            initialize_postgres(cls.database_url, schema_path)
-
-            table_names = (
-                "calendar_events",
-                "project_invitations",
-                "project_memberships",
-                "meeting_responses",
-                "meeting_participants",
-                "meeting_slots",
-                "meetings",
-                "tasks",
-                "members",
-                "projects",
-                "users",
+            cls.migration_username = cls.unique_username(
+                "postgres-migration-owner"
+            )
+            cls.migration_password = (
+                f"correct-horse-battery-{cls.migration_username}"
             )
             with closing(
                 connect_database(cls.database_url, app_path.with_name("unused.db"))
-            ) as db:
-                for table_name in table_names:
-                    count = db.execute(
-                        f"SELECT COUNT(*) FROM {table_name}"
-                    ).fetchone()[0]
-                    if count:
-                        raise AssertionError(
-                            f"PostgreSQL 測試資料庫不是空的："
-                            f"{table_name} 有 {count} 筆資料。"
-                        )
+            ) as db, db:
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS users (
+                        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                        username TEXT NOT NULL UNIQUE,
+                        password_hash TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS projects (
+                        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                        name TEXT NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS members (
+                        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                        project_id BIGINT NOT NULL REFERENCES projects(id),
+                        name TEXT NOT NULL,
+                        group_name TEXT NOT NULL,
+                        skills TEXT NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS tasks (
+                        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                        project_id BIGINT NOT NULL REFERENCES projects(id),
+                        title TEXT NOT NULL,
+                        due_date TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT '待認領',
+                        owner_id BIGINT REFERENCES members(id),
+                        submission_url TEXT,
+                        reviewer_id BIGINT REFERENCES members(id),
+                        return_reason TEXT
+                    )
+                    """
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS project_memberships (
+                        project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        member_id BIGINT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+                        role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+                        PRIMARY KEY (project_id, user_id),
+                        UNIQUE (project_id, member_id)
+                    )
+                    """
+                )
+                user_result = db.execute(
+                    """
+                    INSERT INTO users (username, password_hash, created_at)
+                    VALUES (?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        cls.migration_username,
+                        generate_password_hash(cls.migration_password),
+                        "2026-12-01T00:00:00+00:00",
+                    ),
+                )
+                cls.legacy_user_id = user_result.fetchone()[0]
+                user_result.close()
+                cls.created_usernames.append(cls.migration_username)
+                project_result = db.execute(
+                    "INSERT INTO projects (name) VALUES (?) RETURNING id",
+                    ("Legacy PostgreSQL Project",),
+                )
+                cls.legacy_project_id = project_result.fetchone()[0]
+                project_result.close()
+                cls.created_project_ids.append(cls.legacy_project_id)
+                member_result = db.execute(
+                    """
+                    INSERT INTO members (project_id, name, group_name, skills)
+                    VALUES (?, ?, ?, ?) RETURNING id
+                    """,
+                    (cls.legacy_project_id, "Legacy Owner", "", ""),
+                )
+                cls.legacy_member_id = member_result.fetchone()[0]
+                member_result.close()
+                db.execute(
+                    """
+                    INSERT INTO project_memberships
+                        (project_id, user_id, member_id, role)
+                    VALUES (?, ?, ?, 'owner')
+                    """,
+                    (
+                        cls.legacy_project_id,
+                        cls.legacy_user_id,
+                        cls.legacy_member_id,
+                    ),
+                )
+                legacy_task_result = db.execute(
+                    """
+                    INSERT INTO tasks (project_id, title, due_date)
+                    VALUES (?, ?, ?) RETURNING id
+                    """,
+                    (
+                        cls.legacy_project_id,
+                        "Legacy date-only task",
+                        "2026-12-20",
+                    ),
+                )
+                cls.legacy_task_id = legacy_task_result.fetchone()[0]
+                legacy_task_result.close()
+
+            initialize_postgres(cls.database_url, schema_path)
+            initialize_postgres(cls.database_url, schema_path)
 
             spec = importlib.util.spec_from_file_location(
                 "group_relay_postgres_test_app", app_path
@@ -73,35 +287,17 @@ class PostgresIntegrationTests(unittest.TestCase):
             spec.loader.exec_module(cls.module)
             cls.module.app.config.update(TESTING=True, WTF_CSRF_ENABLED=True)
         except Exception:
+            cls.cleanup_test_resources()
             cls.restore_environment()
             raise
 
     @classmethod
     def tearDownClass(cls):
         sys.modules.pop("group_relay_postgres_test_app", None)
-        try:
-            with closing(
-                connect_database(cls.database_url, Path("unused.db"))
-            ) as db, db:
-                db.execute(
-                    """
-                    TRUNCATE TABLE
-                        calendar_events,
-                        project_invitations,
-                        project_memberships,
-                        meeting_responses,
-                        meeting_participants,
-                        meeting_slots,
-                        meetings,
-                        tasks,
-                        members,
-                        projects,
-                        users
-                    RESTART IDENTITY CASCADE
-                    """
-                )
-        finally:
-            cls.restore_environment()
+        cls.restore_environment()
+
+    def tearDown(self):
+        self.cleanup_test_resources()
 
     def csrf_token(self, client, path):
         response = client.get(path, follow_redirects=True)
@@ -114,6 +310,7 @@ class PostgresIntegrationTests(unittest.TestCase):
         return match.group(1)
 
     def register(self, client, username):
+        self.created_usernames.append(username)
         return client.post(
             "/register",
             data={
@@ -124,10 +321,121 @@ class PostgresIntegrationTests(unittest.TestCase):
             follow_redirects=True,
         )
 
+    def test_legacy_schema_migration_and_calendar_items(self):
+        app = self.module.app
+        legacy_owner = app.test_client()
+        login_response = legacy_owner.post(
+            "/login",
+            data={
+                "csrf_token": self.csrf_token(legacy_owner, "/login"),
+                "username": self.migration_username,
+                "password": self.migration_password,
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(login_response.status_code, 200)
+
+        project_path = f"/projects/{self.legacy_project_id}"
+        calendar_path = f"{project_path}/calendar"
+        calendar_html = legacy_owner.get(
+            f"{calendar_path}?month=2026-12"
+        ).get_data(as_text=True)
+        self.assertIn("Legacy date-only task", calendar_html)
+        self.assertIn("日期", calendar_html)
+
+        csrf_token = self.csrf_token(legacy_owner, calendar_path)
+        schedule_response = legacy_owner.post(
+            f"{project_path}/calendar/items",
+            data={
+                "csrf_token": csrf_token,
+                "kind": "schedule",
+                "title": "PostgreSQL migration schedule",
+                "event_date": "2026-12-21",
+                "is_all_day": "1",
+                "month": "2026-12",
+                "member_id": "",
+            },
+        )
+        self.assertEqual(schedule_response.status_code, 302)
+
+        todo_response = legacy_owner.post(
+            f"{project_path}/calendar/items",
+            data={
+                "csrf_token": csrf_token,
+                "kind": "task",
+                "title": "PostgreSQL timed todo",
+                "event_date": "2026-12-22",
+                "due_time": "14:30",
+                "owner_id": str(self.legacy_member_id),
+                "month": "2026-12",
+                "member_id": "",
+            },
+        )
+        self.assertEqual(todo_response.status_code, 302)
+
+        with closing(self.module.connect_db()) as db:
+            legacy_task = db.execute(
+                """
+                SELECT title, due_date, due_time
+                FROM tasks WHERE id = ?
+                """,
+                (self.legacy_task_id,),
+            ).fetchone()
+            schedule = db.execute(
+                """
+                SELECT title, event_date, is_all_day
+                FROM calendar_events
+                WHERE project_id = ? AND title = ?
+                """,
+                (
+                    self.legacy_project_id,
+                    "PostgreSQL migration schedule",
+                ),
+            ).fetchone()
+            todo = db.execute(
+                """
+                SELECT title, due_date, due_time, owner_id
+                FROM tasks
+                WHERE project_id = ? AND title = ?
+                """,
+                (self.legacy_project_id, "PostgreSQL timed todo"),
+            ).fetchone()
+
+        self.assertEqual(
+            legacy_task,
+            ("Legacy date-only task", "2026-12-20", None),
+        )
+        self.assertEqual(
+            schedule,
+            ("PostgreSQL migration schedule", "2026-12-21", 1),
+        )
+        self.assertEqual(
+            todo,
+            (
+                "PostgreSQL timed todo",
+                "2026-12-22",
+                "14:30",
+                self.legacy_member_id,
+            ),
+        )
+
+        initialize_postgres(self.database_url, Path(__file__).resolve().parents[1] / "schema_postgres.sql")
+        with closing(self.module.connect_db()) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT title FROM tasks WHERE id = ?",
+                    (self.legacy_task_id,),
+                ).fetchone()[0],
+                "Legacy date-only task",
+            )
+
     def test_project_invitation_claim_and_restart_persistence(self):
         app = self.module.app
+        alice_username = self.unique_username("postgres-alice")
+        bob_username = self.unique_username("postgres-bob")
+        charlie_username = self.unique_username("postgres-charlie")
         alice = app.test_client()
-        self.assertEqual(self.register(alice, "postgres-alice").status_code, 200)
+        self.assertEqual(self.register(alice, alice_username).status_code, 200)
 
         create_response = alice.post(
             "/projects/new",
@@ -144,6 +452,7 @@ class PostgresIntegrationTests(unittest.TestCase):
         self.assertEqual(create_response.status_code, 302)
         project_path = create_response.headers["Location"]
         project_id = int(project_path.rsplit("/", 1)[1])
+        self.created_project_ids.append(project_id)
 
         with closing(self.module.connect_db()) as db:
             bob_member_id = db.execute(
@@ -169,7 +478,7 @@ class PostgresIntegrationTests(unittest.TestCase):
         bob = app.test_client()
         self.assertEqual(bob.get(invitation_path).status_code, 302)
         self.assertEqual(
-            self.register(bob, "postgres-bob").status_code,
+            self.register(bob, bob_username).status_code,
             200,
         )
         accept_response = bob.post(
@@ -211,7 +520,7 @@ class PostgresIntegrationTests(unittest.TestCase):
 
         charlie = app.test_client()
         self.assertEqual(
-            self.register(charlie, "postgres-charlie").status_code,
+            self.register(charlie, charlie_username).status_code,
             200,
         )
         self.assertEqual(charlie.get(project_path).status_code, 404)
@@ -231,8 +540,8 @@ class PostgresIntegrationTests(unittest.TestCase):
             "/login",
             data={
                 "csrf_token": self.csrf_token(restarted_bob, "/login"),
-                "username": "postgres-bob",
-                "password": "correct-horse-battery-postgres-bob",
+                "username": bob_username,
+                "password": f"correct-horse-battery-{bob_username}",
             },
             follow_redirects=True,
         )
