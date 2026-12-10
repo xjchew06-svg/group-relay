@@ -130,6 +130,7 @@ class AuthAccessTests(unittest.TestCase):
         project_html = alice.get(project_path).get_data(as_text=True)
         self.assertNotIn("operator_id", project_html)
         self.assertNotIn("測試操作人", project_html)
+        self.assertIn("這是我的資料", alice.get("/projects/new").get_data(as_text=True))
         self.assertIn("專案概覽", project_html)
         self.assertIn('role="progressbar"', project_html)
         self.assertIn("grid-template-columns: minmax(0, 1fr)", project_html)
@@ -498,7 +499,10 @@ class AuthAccessTests(unittest.TestCase):
         )
         self.assertIn("aria-current=\"page\"", calendar_html)
         self.assertIn("Team meeting", calendar_html)
-        self.assertIn("calendar-mobile-list", calendar_html)
+        self.assertIn("calendar-day-link", calendar_html)
+        self.assertIn("calendar-mobile-count", calendar_html)
+        self.assertIn("＋1 項", calendar_html)
+        self.assertIn("member_id=", calendar_html)
         self.assertEqual(
             alice.get(f"{project_path}/calendar.ics").status_code, 200
         )

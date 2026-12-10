@@ -721,7 +721,7 @@ PAGE = """
             fields.innerHTML =
                 '<legend>成員 ' + number + '</legend>' +
                 '<p><label><input type="radio" name="owner_member_index" value="' +
-                (number - 1) + '" required> 這是我的組員資料</label></p>' +
+                (number - 1) + '" required> 這是我的資料</label></p>' +
                 '<p><label>姓名 <input name="member_name" required></label></p>' +
                 '<p><label>組別（選填） <input name="group"></label></p>' +
                 '<p><label>擅長項目（選填） <input name="skills"></label></p>';
@@ -1102,14 +1102,55 @@ PROJECT_LAYOUT = """
             height: 100%;
             background: var(--color-primary);
         }
-        .calendar-table { border-collapse: collapse; width: 100%; }
+        .calendar-table { border-collapse: separate; border-spacing: 8px; width: 100%; }
         .calendar-table th, .calendar-table td {
-            border: 1px solid #999;
-            padding: 0.4rem;
+            border: 1px solid var(--color-border);
+            padding: 8px;
             vertical-align: top;
+            background: var(--color-surface);
         }
-        .calendar-table td { height: 7rem; width: 14.28%; }
-        .calendar-table td ul { margin: 0.3rem 0 0; padding-left: 1rem; }
+        .calendar-table th { border: 0; background: transparent; }
+        .calendar-table td {
+            height: clamp(112px, 13vw, 168px);
+            width: 14.28%;
+            border-radius: var(--radius-sm);
+        }
+        .calendar-day-link {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-width: 44px;
+            min-height: 44px;
+            border-radius: var(--radius-pill);
+            font-weight: 700;
+            text-decoration: none;
+        }
+        .calendar-day-link:hover { background: #e5efe8; }
+        .calendar-items {
+            display: grid;
+            gap: 6px;
+            margin: 4px 0 0;
+            padding: 0;
+            list-style: none;
+        }
+        .calendar-items li {
+            padding: 5px 7px;
+            border-left: 3px solid var(--color-primary);
+            border-radius: 4px;
+            background: #eef4ef;
+            font-size: 0.86rem;
+        }
+        .calendar-items li[data-kind="meeting"] {
+            border-left-color: #6a3a7a;
+            background: #f5edf8;
+        }
+        .calendar-more {
+            display: inline-flex;
+            align-items: center;
+            min-height: 44px;
+            font-weight: 700;
+        }
+        .calendar-mobile-count { display: none; }
         .meeting-card {
             padding: 16px;
             border: 1px solid var(--color-border);
@@ -1185,8 +1226,33 @@ PROJECT_LAYOUT = """
             .filter-form button, .publish-form button,
             .task-action-form button { width: 100%; }
             .slot-grid { grid-template-columns: minmax(0, 1fr); }
-            .calendar-table { display: none; }
-            .calendar-mobile-list { display: block; }
+            .calendar-table {
+                display: table;
+                border-spacing: 2px;
+                table-layout: fixed;
+            }
+            .calendar-table th, .calendar-table td {
+                padding: 3px;
+            }
+            .calendar-table td {
+                height: 92px;
+                font-size: 0.78rem;
+            }
+            .calendar-day-link {
+                min-width: 36px;
+                min-height: 36px;
+            }
+            .calendar-items, .calendar-more { display: none; }
+            .calendar-mobile-count {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                min-height: 44px;
+                width: 100%;
+                font-size: 0.78rem;
+                font-weight: 700;
+                text-align: center;
+            }
             .calendar-filter { grid-template-columns: minmax(0, 1fr); }
             .calendar-filter button { width: 100%; }
             .month-nav { align-items: stretch; }
@@ -1675,11 +1741,21 @@ CALENDAR_PAGE = """
     </p>
 
     {% macro show_item(item) %}
-        <li>
-            <strong>{{ item.label }}</strong>｜{{ item.title }}（{{ item.time_text }}）
-            {% if item.owner_name %}｜負責人：{{ item.owner_name }}{% endif %}
-            {% if item.status == '已完成' %}｜已完成{% endif %}
-        </li>
+        <strong>{{ item.label }}</strong>｜{{ item.title }}（{{ item.time_text }}）
+        {% if item.owner_name %}｜負責人：{{ item.owner_name }}{% endif %}
+        {% if item.status == '已完成' %}｜已完成{% endif %}
+    {% endmacro %}
+
+    {% macro day_link(calendar_date) %}
+        <a class="calendar-day-link"
+           href="{{ url_for('project_calendar',
+                            project_id=project_id,
+                            month=month_value,
+                            day=calendar_date.isoformat(),
+                            member_id=member_filter) }}"
+           aria-label="{{ calendar_date.isoformat() }} 的完整清單">
+            {{ calendar_date.day }}
+        </a>
     {% endmacro %}
 
     <table class="calendar-table">
@@ -1696,20 +1772,32 @@ CALENDAR_PAGE = """
                     {% for calendar_date in week %}
                         <td>
                             {% if calendar_date %}
-                                <a href="{{ url_for('project_calendar',
-                                                    project_id=project_id,
-                                                    month=month_value,
-                                                    day=calendar_date.isoformat(),
-                                                    member_id=member_filter) }}">
-                                    {{ calendar_date.day }}
-                                </a>
+                                {{ day_link(calendar_date) }}
                                 {% set day_items = events_by_day.get(calendar_date.isoformat(), []) %}
                                 {% if day_items %}
-                                    <ul>
-                                        {% for item in day_items %}
-                                            {{ show_item(item) }}
+                                    <ul class="calendar-items">
+                                        {% for item in day_items[:3] %}
+                                            <li data-kind="{{ item.kind }}">{{ show_item(item) }}</li>
                                         {% endfor %}
                                     </ul>
+                                    {% if day_items|length > 3 %}
+                                        <a class="calendar-more"
+                                           href="{{ url_for('project_calendar',
+                                                            project_id=project_id,
+                                                            month=month_value,
+                                                            day=calendar_date.isoformat(),
+                                                            member_id=member_filter) }}">
+                                            ＋{{ day_items|length - 3 }} 項
+                                        </a>
+                                    {% endif %}
+                                    <a class="calendar-mobile-count"
+                                       href="{{ url_for('project_calendar',
+                                                        project_id=project_id,
+                                                        month=month_value,
+                                                        day=calendar_date.isoformat(),
+                                                        member_id=member_filter) }}">
+                                        ＋{{ day_items|length }} 項
+                                    </a>
                                 {% endif %}
                             {% endif %}
                         </td>
@@ -1719,33 +1807,13 @@ CALENDAR_PAGE = """
         </tbody>
     </table>
 
-    <div class="calendar-mobile-list" aria-label="本月行事曆項目">
-        {% for week in calendar_weeks %}
-            {% for calendar_date in week %}
-                {% if calendar_date %}
-                    {% set day_items = events_by_day.get(calendar_date.isoformat(), []) %}
-                    {% if day_items %}
-                        <article>
-                            <h3>{{ calendar_date.isoformat() }}</h3>
-                            <ul>
-                                {% for item in day_items %}
-                                    {{ show_item(item) }}
-                                {% endfor %}
-                            </ul>
-                        </article>
-                    {% endif %}
-                {% endif %}
-            {% endfor %}
-        {% endfor %}
-    </div>
-
     {% if selected_day %}
         <h2>{{ selected_day.isoformat() }} 的項目</h2>
         {% set selected_items = events_by_day.get(selected_day.isoformat(), []) %}
         {% if selected_items %}
             <ul>
                 {% for item in selected_items %}
-                    {{ show_item(item) }}
+                    <li data-kind="{{ item.kind }}">{{ show_item(item) }}</li>
                 {% endfor %}
             </ul>
         {% else %}
