@@ -642,7 +642,7 @@ class PostgresIntegrationTests(unittest.TestCase):
         self.assertEqual(restarted_tasks.status_code, 200)
         task_html = restarted_tasks.get_data(as_text=True)
         task_card_match = re.search(
-            r'<article class="task-card">\s*'
+            rf'<article class="task-card" id="task-{task_id}"[^>]*>\s*'
             r'<h3>PostgreSQL persistence task</h3>(.*?)</article>',
             task_html,
             re.DOTALL,
