@@ -1113,7 +1113,7 @@ class AuthAccessTests(unittest.TestCase):
             register_page,
         )
         self.assertIn(
-            "preview-task-short",
+            "產品功能預覽",
             register_page,
         )
         self.assertIn(

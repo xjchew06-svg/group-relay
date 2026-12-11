@@ -1969,7 +1969,26 @@ AUTH_PAGE = """
                 font-weight: 400;
             }
         }
-    </style>
+            /* Compact, accessible account entry layout. */
+        body { font-family: system-ui, sans-serif; }
+        .auth-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: stretch; gap: 0; border-radius: 20px; overflow: hidden; box-shadow: var(--shadow-card); }
+        .auth-card, .preview-card { border: 0; border-radius: 0; box-shadow: none; padding: clamp(20px, 4vw, 40px); }
+        .preview-card { order: -1; background: var(--color-primary); color: var(--color-button-text); }
+        .preview-card .preview-chip, .preview-card h2, .preview-card .preview-intro, .preview-task { display: block; }
+        .preview-card .preview-chip { padding: 0; background: transparent; color: inherit; }
+        .preview-card h2 { margin: 12px 0; }
+        .preview-task { color: var(--color-text); background: var(--color-surface); border: 0; border-radius: 12px; }
+        .preview-task-short { display: none; }
+        .preview-progress { height: 8px; border-radius: 8px; background: var(--color-border); overflow: hidden; margin: 12px 0; }
+        .preview-progress span { display: block; width: 75%; height: 100%; background: var(--color-primary); }
+        .preview-task p { margin: 8px 0; }
+        .theme-options { grid-template-columns: repeat(5,minmax(0,1fr)); gap: 4px; }
+        .theme-option { position: relative; border: 2px solid transparent; padding: 6px 2px; font-size: .85rem; }
+        .theme-option input { position: absolute; opacity: 0; width: 1px; height: 1px; min-height: 0; }
+        .theme-option .theme-check { position: absolute; top: 8px; color: white; background: #222; font-size: .75rem; }
+        fieldset.field { border: 0; padding: 0; min-width: 0; }
+        @media (max-width: 760px) { .auth-layout { grid-template-columns: minmax(0, 1fr); } .preview-card { padding: 20px; } }
+</style>
 </head>
 <body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
     <main class="auth-shell">
@@ -2039,18 +2058,17 @@ AUTH_PAGE = """
                     <p class="auth-switch">還沒有帳號？<a href="{{ url_for('register') }}">註冊</a></p>
                 {% endif %}
             </section>
-            <aside class="preview-card" aria-label="任務預覽">
-                <span class="preview-chip">本週進度</span>
-                <h2>團隊任務一目了然</h2>
-                <p class="preview-intro">登入後可查看跨專案任務、待確認事項與三日內行程。</p>
+            <aside class="preview-card" aria-label="產品功能預覽">
+                <span class="preview-chip">GROUP RELAY · 小組接力</span>
+                <h2>合作有方向，進度看得見。</h2>
+                <p class="preview-intro">把任務分工、交件進度、行事曆與約時間整合在同一個地方。</p>
                 <div class="preview-task">
-                    <strong>完成簡報初稿</strong>
-                    <span>示範專案｜明天截止</span>
+                    <strong>期末專案 · 示範資料</strong>
+                    <p>團隊進度 75%</p><div class="preview-progress"><span></span></div>
+                    <p>✓ 資料蒐集 · 已完成</p><p>✓ 報告撰寫 · 已完成</p>
+                    <p>○ 完成簡報初稿 · 明天截止</p>
+                    <hr><p>下一次小組討論 · 明天 14:00</p>
                 </div>
-                <p class="preview-task-short">
-                    完成簡報初稿
-                    <span>明天截止</span>
-                </p>
             </aside>
         </div>
     </main>
@@ -2994,16 +3012,23 @@ INVITATION_PAGE = """
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>接受專案邀請｜小組接力</title>
+    <style>
+    * { box-sizing: border-box; } body { margin: 0; padding: 24px 12px; font: 16px/1.6 system-ui,sans-serif; background: #f4f5fa; color: #202238; }
+    main { max-width: 480px; margin: 5vh auto; background: white; border-radius: 20px; overflow: hidden; box-shadow: 0 12px 40px #20223818; }
+    header { background: #43316b; color: white; padding: 28px; } header h1 { font-size: 1.7rem; margin: 12px 0; } header p { margin: 0; }
+    section { padding: 24px; } .project { background: #f4f5fa; border-radius: 12px; padding: 16px; overflow-wrap: anywhere; }
+    a,button { color: #43316b; } .action,button { display: block; width: 100%; padding: 12px; margin: 12px 0; border: 1px solid #43316b; border-radius: 10px; font: inherit; text-align: center; text-decoration: none; cursor: pointer; background: white; }
+    .primary { background: #43316b; color: white; } .cancel { display: block; text-align: center; margin-top: 20px; }
+    </style>
 </head>
 <body>
-    <h1>接受專案邀請</h1>
-    <p>專案：{{ project_name }}</p>
-    <p>加入身分：{{ member_name }}</p>
+    <main><header><strong>GROUP RELAY · 小組接力</strong><h1>接受專案邀請</h1><p>一起分工、掌握進度，讓合作順利接棒。</p></header><section>
+    <div class="project"><strong>專案：{{ project_name }}</strong><p>組員名稱：{{ member_name }}</p><p>加入身分：團隊成員</p></div>
     {% if username %}
     <p>目前登入帳號：{{ username }}。請確認這是你要使用的帳號。</p>
     <form method="post">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <button type="submit">以 {{ username }} 的帳號加入</button>
+        <button class="primary" type="submit">以 {{ username }} 的帳號加入</button>
     </form>
     <form method="post" action="{{ url_for('switch_invitation_account', token=token) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -3011,9 +3036,9 @@ INVITATION_PAGE = """
     </form>
     {% else %}
     <p>請先登入或註冊，再確認加入專案。</p>
-    <a href="{{ url_for('login') }}">登入</a> · <a href="{{ url_for('register') }}">註冊</a>
+    <a class="action primary" href="{{ url_for('login') }}">登入</a><a class="action" href="{{ url_for('register') }}">註冊</a>
     {% endif %}
-    <p><a href="{{ url_for('personal_dashboard') }}">取消並回到個人總覽</a></p>
+    <p><a class="cancel" href="{{ url_for('personal_dashboard') }}">取消並回到個人總覽</a></p></section></main>
 </body>
 </html>
 """
@@ -3480,7 +3505,7 @@ CALENDAR_PAGE = """
         </section>
     {% endif %}
 
-    <dialog id="calendar-item-dialog" {% if dialog_open %}open{% endif %}>
+    <dialog id="calendar-item-dialog" data-auto-open="{{ '1' if dialog_open else '0' }}">
         <form class="dialog-content"
               method="post"
               action="{{ url_for('save_calendar_item', project_id=project_id) }}">
@@ -3588,8 +3613,16 @@ CALENDAR_PAGE = """
             ownerField.classList.toggle("hidden", isSchedule);
         };
 
-        openButton.addEventListener("click", () => dialog.showModal());
+        openButton.addEventListener("click", () => { if (!dialog.open) dialog.showModal(); });
         closeButton.addEventListener("click", () => dialog.close());
+        dialog.addEventListener("close", () => {
+            if (dialog.dataset.autoOpen === "1") {
+                const url = new URL(location.href);
+                for (const key of ["edit_kind", "edit_id", "new_date", "open_new", "kind"]) url.searchParams.delete(key);
+                location.replace(url.href);
+            }
+        });
+        if (dialog.dataset.autoOpen === "1") dialog.showModal();
         kindInputs.forEach(input => input.addEventListener("change", updateKind));
         allDay.addEventListener("change", updateKind);
         updateKind();
@@ -4431,7 +4464,14 @@ def create_project_invitation(project_id):
             ),
         )
 
-    invitation_url = url_for("accept_invitation", token=token, _external=True)
+    public_origin = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+    if public_origin:
+        parsed = urlsplit(public_origin)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+            raise RuntimeError("PUBLIC_BASE_URL 必須為 HTTPS 網站根網址")
+        invitation_url = public_origin + url_for("accept_invitation", token=token)
+    else:
+        invitation_url = url_for("accept_invitation", token=token, _external=True)
     flash(invitation_url, "invitation")
     return redirect(url_for("project_page", project_id=project_id))
 
@@ -5718,6 +5758,11 @@ def add_phase2_interactions(response):
         html = response.get_data(as_text=True)
         if "</body>" in html:
             response.set_data(html.replace("</body>", PHASE2_SCRIPT + "</body>", 1))
+    if response.mimetype == "text/html":
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 @app.post("/meetings/<int:meeting_id>/finalize")
