@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 
@@ -488,6 +489,7 @@ class AuthAccessTests(unittest.TestCase):
         bob = app.test_client()
         self.assertEqual(bob.get(invitation_path).status_code, 302)
         invitation_page = self.register(bob, "bob")
+        self.assertEqual(invitation_page.request.path, invitation_path)
         self.assertIn("接受專案邀請", invitation_page.get_data(as_text=True))
         accept_response = bob.post(
             invitation_path,
@@ -780,16 +782,274 @@ class AuthAccessTests(unittest.TestCase):
         )
         self.assertEqual(logout_response.status_code, 302)
         self.assertEqual(bob.get("/projects").status_code, 302)
+        relogin = app.test_client()
+        login_response = relogin.post(
+            "/login",
+            data={
+                "csrf_token": self.csrf_token(relogin, "/login"),
+                "username": "bob",
+                "password": "correct-horse-battery-bob",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(login_response.status_code, 200)
+        self.assertEqual(login_response.request.path, "/dashboard")
+
+    def test_personal_dashboard_is_scoped_to_each_account(self):
+        app = self.module.app
+        alice = app.test_client()
+        bob = app.test_client()
+        empty = app.test_client()
+
         self.assertEqual(
-            bob.post(
-                "/login",
-                data={
-                    "csrf_token": self.csrf_token(bob, "/login"),
-                    "username": "bob",
-                    "password": "correct-horse-battery-bob",
-                },
-                follow_redirects=True,
-            ).status_code,
+            self.register(alice, "dashboard-alice").status_code,
+            200,
+        )
+        self.assertEqual(alice.get("/").headers["Location"], "/dashboard")
+        self.assertEqual(
+            self.register(bob, "dashboard-bob").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.register(empty, "dashboard-empty").status_code,
+            200,
+        )
+
+        alice_project_path, alice_project_id = self.create_project(
+            alice,
+            "Alice Dashboard Project",
+            ["Alice", "Alice teammate"],
+        )
+        _, alice_other_project_id = self.create_project(
+            alice,
+            "Alice Other Project",
+            ["Alice"],
+        )
+        bob_project_path, bob_project_id = self.create_project(
+            bob,
+            "Bob Dashboard Project",
+            ["Bob"],
+        )
+
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
+            alice_member_id = db.execute(
+                """
+                SELECT id FROM members
+                WHERE project_id = ? AND name = 'Alice'
+                """,
+                (alice_project_id,),
+            ).fetchone()[0]
+            alice_teammate_id = db.execute(
+                """
+                SELECT id FROM members
+                WHERE project_id = ? AND name = 'Alice teammate'
+                """,
+                (alice_project_id,),
+            ).fetchone()[0]
+            bob_member_id = db.execute(
+                "SELECT id FROM members WHERE project_id = ?",
+                (bob_project_id,),
+            ).fetchone()[0]
+
+            db.execute(
+                """
+                INSERT INTO tasks
+                    (project_id, title, due_date, status, owner_id)
+                VALUES (?, 'Alice owned task', ?, '進行中', ?)
+                """,
+                (
+                    alice_project_id,
+                    (date.today() + timedelta(days=1)).isoformat(),
+                    alice_member_id,
+                ),
+            )
+            db.execute(
+                """
+                INSERT INTO tasks
+                    (project_id, title, due_date, status, owner_id, reviewer_id)
+                VALUES (?, 'Alice review task', ?, '待確認', ?, ?)
+                """,
+                (
+                    alice_project_id,
+                    (date.today() + timedelta(days=2)).isoformat(),
+                    alice_teammate_id,
+                    alice_member_id,
+                ),
+            )
+            db.execute(
+                """
+                INSERT INTO tasks
+                    (project_id, title, due_date, status, owner_id)
+                VALUES (?, 'Alice completed task', ?, '已完成', ?)
+                """,
+                (
+                    alice_project_id,
+                    date.today().isoformat(),
+                    alice_member_id,
+                ),
+            )
+            db.execute(
+                """
+                INSERT INTO tasks
+                    (project_id, title, due_date, status, owner_id)
+                VALUES (?, 'Bob private task', ?, '進行中', ?)
+                """,
+                (
+                    bob_project_id,
+                    date.today().isoformat(),
+                    bob_member_id,
+                ),
+            )
+
+            alice_meeting_result = db.execute(
+                """
+                INSERT INTO meetings
+                    (project_id, title, organizer_id, status)
+                VALUES (?, 'Alice upcoming meeting', ?, '已定案')
+                RETURNING id
+                """,
+                (alice_project_id, alice_member_id),
+            )
+            alice_meeting_id = alice_meeting_result.fetchone()[0]
+            alice_meeting_result.close()
+            alice_slot_result = db.execute(
+                """
+                INSERT INTO meeting_slots (meeting_id, starts_at, ends_at)
+                VALUES (?, ?, ?) RETURNING id
+                """,
+                (
+                    alice_meeting_id,
+                    (datetime.now() + timedelta(days=1)).replace(
+                        hour=10,
+                        minute=0,
+                        second=0,
+                        microsecond=0,
+                    ).isoformat(),
+                    (datetime.now() + timedelta(days=1)).replace(
+                        hour=11,
+                        minute=0,
+                        second=0,
+                        microsecond=0,
+                    ).isoformat(),
+                ),
+            )
+            alice_slot_id = alice_slot_result.fetchone()[0]
+            alice_slot_result.close()
+            db.execute(
+                "UPDATE meetings SET finalized_slot_id = ? WHERE id = ?",
+                (alice_slot_id, alice_meeting_id),
+            )
+            db.execute(
+                "INSERT INTO meeting_participants (meeting_id, member_id) VALUES (?, ?)",
+                (alice_meeting_id, alice_member_id),
+            )
+
+            bob_meeting_result = db.execute(
+                """
+                INSERT INTO meetings
+                    (project_id, title, organizer_id, status)
+                VALUES (?, 'Bob private meeting', ?, '已定案')
+                RETURNING id
+                """,
+                (bob_project_id, bob_member_id),
+            )
+            bob_meeting_id = bob_meeting_result.fetchone()[0]
+            bob_meeting_result.close()
+            bob_slot_result = db.execute(
+                """
+                INSERT INTO meeting_slots (meeting_id, starts_at, ends_at)
+                VALUES (?, ?, ?) RETURNING id
+                """,
+                (
+                    bob_meeting_id,
+                    (datetime.now() + timedelta(days=1)).replace(
+                        hour=12,
+                        minute=0,
+                        second=0,
+                        microsecond=0,
+                    ).isoformat(),
+                    (datetime.now() + timedelta(days=1)).replace(
+                        hour=13,
+                        minute=0,
+                        second=0,
+                        microsecond=0,
+                    ).isoformat(),
+                ),
+            )
+            bob_slot_id = bob_slot_result.fetchone()[0]
+            bob_slot_result.close()
+            db.execute(
+                "UPDATE meetings SET finalized_slot_id = ? WHERE id = ?",
+                (bob_slot_id, bob_meeting_id),
+            )
+            db.execute(
+                "INSERT INTO meeting_participants (meeting_id, member_id) VALUES (?, ?)",
+                (bob_meeting_id, bob_member_id),
+            )
+
+        self.assertEqual(alice.get(alice_project_path).status_code, 200)
+        alice_dashboard = alice.get("/dashboard")
+        self.assertEqual(alice_dashboard.status_code, 200)
+        alice_html = alice_dashboard.get_data(as_text=True)
+        self.assertIn("dashboard-alice", alice_html)
+        self.assertIn("Alice Dashboard Project", alice_html)
+        self.assertIn("Alice owned task", alice_html)
+        self.assertIn("Alice review task", alice_html)
+        self.assertIn("Alice upcoming meeting", alice_html)
+        self.assertIn("1／3 項已完成（33%）", alice_html)
+        self.assertNotIn("Bob Dashboard Project", alice_html)
+        self.assertNotIn("Bob private task", alice_html)
+        self.assertNotIn("Bob private meeting", alice_html)
+
+        self.assertEqual(bob.get(bob_project_path).status_code, 200)
+        bob_dashboard = bob.get("/dashboard")
+        self.assertEqual(bob_dashboard.status_code, 200)
+        bob_html = bob_dashboard.get_data(as_text=True)
+        self.assertIn("dashboard-bob", bob_html)
+        self.assertIn("Bob Dashboard Project", bob_html)
+        self.assertIn("Bob private task", bob_html)
+        self.assertIn("Bob private meeting", bob_html)
+        self.assertNotIn("Alice Dashboard Project", bob_html)
+        self.assertNotIn("Alice owned task", bob_html)
+        self.assertNotIn("Alice upcoming meeting", bob_html)
+
+        empty_dashboard = empty.get("/dashboard")
+        self.assertEqual(empty_dashboard.status_code, 200)
+        empty_html = empty_dashboard.get_data(as_text=True)
+        self.assertIn("開始建立你的第一個專案", empty_html)
+        self.assertIn("建立專案", empty_html)
+        empty_projects_html = empty.get("/projects").get_data(as_text=True)
+        self.assertIn("目前沒有加入任何專案", empty_projects_html)
+        self.assertIn("建立專案", empty_projects_html)
+        self.assertIn("回到個人總覽", empty_projects_html)
+
+        projects_response = alice.get("/projects")
+        self.assertEqual(projects_response.status_code, 200)
+        projects_html = projects_response.get_data(as_text=True)
+        self.assertIn("完整專案列表", projects_html)
+        self.assertIn("回到個人總覽", projects_html)
+        self.assertIn("＋ 新增專案", projects_html)
+        self.assertIn("project-card", projects_html)
+        self.assertIn("Alice Dashboard Project", projects_html)
+        self.assertIn("Alice Other Project", projects_html)
+        self.assertIn("專案建立者", projects_html)
+        self.assertIn(
+            f'href="{alice_project_path}"',
+            projects_html,
+        )
+
+        dashboard_link = 'href="/dashboard">個人總覽</a>'
+        for project_page_path in (
+            alice_project_path,
+            f"{alice_project_path}/tasks",
+            f"{alice_project_path}/meetings",
+            f"{alice_project_path}/calendar",
+        ):
+            page_html = alice.get(project_page_path).get_data(as_text=True)
+            self.assertIn(dashboard_link, page_html)
+
+        self.assertEqual(
+            alice.get("/dashboard").status_code,
             200,
         )
 

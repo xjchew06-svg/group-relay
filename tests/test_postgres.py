@@ -319,7 +319,7 @@ class PostgresIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(match, f"CSRF token missing from {path}")
         return match.group(1)
 
-    def register(self, client, username, expected_path="/projects"):
+    def register(self, client, username, expected_path="/dashboard"):
         self.created_usernames.append(username)
         response = client.post(
             "/register",

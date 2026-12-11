@@ -97,7 +97,7 @@ def redirect_after_login(next_url=""):
     next_url = next_url or session.pop("_next", "")
     if next_url.startswith("/") and not next_url.startswith("//"):
         return redirect(next_url)
-    return redirect(url_for("my_projects"))
+    return redirect(url_for("personal_dashboard"))
 
 
 def initialize_sqlite():
@@ -478,7 +478,7 @@ PAGE = """
                 <a href="{{ url_for('project_calendar',
                                     project_id=project_id,
                                     member_id=selected_member_id) }}">行事曆</a>
-                <a href="{{ url_for('my_projects') }}">我的專案</a>
+                <a href="{{ url_for('personal_dashboard') }}">個人總覽</a>
             </nav>
         </header>
 
@@ -707,10 +707,10 @@ PAGE = """
             <p>目前沒有已定案會議。</p>
         {% endif %}
         </section>
-        <a href="{{ url_for('my_projects') }}">回到我的專案</a>
+        <a href="{{ url_for('personal_dashboard') }}">回到個人總覽</a>
     {% else %}
         <h2>建立專案</h2>
-        <p><a href="{{ url_for('my_projects') }}">回到我的專案</a></p>
+        <p><a href="{{ url_for('personal_dashboard') }}">回到個人總覽</a></p>
         {% if error %}<p role="alert">{{ error }}</p>{% endif %}
 
         <form method="post">
@@ -1343,7 +1343,7 @@ PROJECT_LAYOUT = """
                {% if active_page == 'meetings' %}aria-current="page"{% endif %}>約時間</a>
             <a href="{{ url_for('project_calendar', project_id=project_id) }}"
                {% if active_page == 'calendar' %}aria-current="page"{% endif %}>行事曆</a>
-            <a href="{{ url_for('my_projects') }}">我的專案</a>
+            <a href="{{ url_for('personal_dashboard') }}">個人總覽</a>
         </nav>
         <main class="project-content">
             {{ content|safe }}
@@ -1675,30 +1675,438 @@ PROJECTS_PAGE = """
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>我的專案｜小組接力</title>
+    <title>完整專案列表｜小組接力</title>
+    <style>
+        * { box-sizing: border-box; }
+        :root {
+            --color-bg: #f7f8f5;
+            --color-surface: #ffffff;
+            --color-text: #18231b;
+            --color-muted: #526157;
+            --color-border: #aeb8b1;
+            --color-primary: #23643b;
+            --color-primary-hover: #174927;
+            --color-focus: #0b65c2;
+            --radius-sm: 8px;
+            --radius-md: 12px;
+            --shadow-card: 0 2px 10px rgb(24 35 27 / 8%);
+        }
+        body {
+            max-width: 1280px;
+            margin: 0 auto;
+            padding: clamp(12px, 2vw, 24px);
+            color: var(--color-text);
+            background: var(--color-bg);
+            font-size: clamp(16px, 1.1vw, 18px);
+            line-height: 1.5;
+        }
+        h1 { font-size: clamp(1.75rem, 4vw, 2.35rem); }
+        h2 { font-size: clamp(1.35rem, 3vw, 1.75rem); }
+        h1, h2, p, a {
+            overflow-wrap: anywhere;
+            word-break: normal;
+        }
+        a { color: var(--color-primary); }
+        button, .button-link {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 44px;
+            padding: 8px 14px;
+            border: 1px solid var(--color-primary);
+            border-radius: var(--radius-sm);
+            color: #ffffff;
+            background: var(--color-primary);
+            font: inherit;
+            text-decoration: none;
+            cursor: pointer;
+        }
+        button:hover, .button-link:hover { background: var(--color-primary-hover); }
+        button:focus-visible, a:focus-visible {
+            outline: 3px solid var(--color-focus);
+            outline-offset: 2px;
+        }
+        .page-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 24px;
+        }
+        .page-header h1, .page-header p { margin: 0; }
+        .page-actions {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: flex-end;
+            gap: 8px;
+        }
+        .page-actions form { margin: 0; }
+        .project-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 16px;
+        }
+        .project-card {
+            display: block;
+            min-width: 0;
+            padding: clamp(16px, 2vw, 24px);
+            border: 1px solid #d8ded9;
+            border-radius: var(--radius-md);
+            color: var(--color-text);
+            background: var(--color-surface);
+            box-shadow: var(--shadow-card);
+            text-decoration: none;
+        }
+        .project-card:hover {
+            border-color: var(--color-primary);
+            background: #f9fbf9;
+        }
+        .project-card h2 { margin: 0 0 8px; color: var(--color-primary); }
+        .project-card p { margin: 0; color: var(--color-muted); }
+        .empty-state {
+            padding: clamp(16px, 2vw, 24px);
+            border: 1px dashed var(--color-border);
+            border-radius: var(--radius-md);
+            background: var(--color-surface);
+        }
+        @media (max-width: 699px) {
+            .page-header {
+                align-items: stretch;
+                flex-direction: column;
+            }
+            .page-actions { justify-content: stretch; }
+            .page-actions a,
+            .page-actions button {
+                flex: 1 1 140px;
+                text-align: center;
+            }
+            .project-grid { grid-template-columns: minmax(0, 1fr); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                scroll-behavior: auto !important;
+                transition: none !important;
+            }
+        }
+    </style>
 </head>
 <body>
-    <h1>我的專案</h1>
-    <p>登入帳號：{{ username }}</p>
-    <form method="post" action="{{ url_for('logout') }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <button type="submit">登出</button>
-    </form>
-    <p><a href="{{ url_for('create_project') }}">建立專案</a></p>
+    <header class="page-header">
+        <div>
+            <h1>完整專案列表</h1>
+            <p>{{ username }}</p>
+        </div>
+        <div class="page-actions">
+            <a class="button-link" href="{{ url_for('personal_dashboard') }}">回到個人總覽</a>
+            <a class="button-link" href="{{ url_for('create_project') }}">＋ 新增專案</a>
+            <form method="post" action="{{ url_for('logout') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit">登出</button>
+            </form>
+        </div>
+    </header>
     {% if projects %}
-        <ul>
+        <main class="project-grid">
             {% for project in projects %}
-                <li>
-                    <a href="{{ url_for('project_page', project_id=project.id) }}">
-                        {{ project.name }}
-                    </a>
-                    ｜{{ project.member_name }}（
-                    {{ '專案建立者' if project.role == 'owner' else '組員' }}）
-                </li>
+                <a class="project-card"
+                   href="{{ url_for('project_page', project_id=project.id) }}">
+                    <h2>{{ project.name }}</h2>
+                    <p>{{ project.member_name }}｜{{ '專案建立者' if project.role == 'owner' else '組員' }}</p>
+                </a>
             {% endfor %}
-        </ul>
+        </main>
     {% else %}
-        <p>目前沒有加入任何專案。</p>
+        <section class="empty-state">
+            <h2>目前沒有加入任何專案</h2>
+            <p>建立專案後，就能在個人總覽查看進度、任務與三日內行程。</p>
+            <a class="button-link" href="{{ url_for('create_project') }}">建立專案</a>
+        </section>
+    {% endif %}
+</body>
+</html>
+"""
+
+DASHBOARD_PAGE = """
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>個人總覽｜小組接力</title>
+    <style>
+        * { box-sizing: border-box; }
+        :root {
+            --color-bg: #f7f8f5;
+            --color-surface: #ffffff;
+            --color-text: #18231b;
+            --color-muted: #526157;
+            --color-border: #aeb8b1;
+            --color-primary: #23643b;
+            --color-primary-hover: #174927;
+            --color-focus: #0b65c2;
+            --radius-sm: 8px;
+            --radius-md: 12px;
+            --radius-pill: 999px;
+            --shadow-card: 0 2px 10px rgb(24 35 27 / 8%);
+        }
+        body {
+            max-width: 1280px;
+            margin: 0 auto;
+            padding: clamp(12px, 2vw, 24px);
+            color: var(--color-text);
+            background: var(--color-bg);
+            font-size: clamp(16px, 1.1vw, 18px);
+            line-height: 1.5;
+        }
+        h1 { font-size: clamp(1.75rem, 4vw, 2.35rem); }
+        h2 { font-size: clamp(1.35rem, 3vw, 1.75rem); }
+        h3 { font-size: clamp(1.1rem, 2vw, 1.3rem); }
+        h1, h2, h3, p, dd, li, a, label {
+            overflow-wrap: anywhere;
+            word-break: normal;
+        }
+        a { color: var(--color-primary); }
+        button, .button-link {
+            min-height: 44px;
+            padding: 8px 14px;
+            border: 1px solid var(--color-primary);
+            border-radius: var(--radius-sm);
+            color: #ffffff;
+            background: var(--color-primary);
+            font: inherit;
+            text-decoration: none;
+            cursor: pointer;
+        }
+        button:hover, .button-link:hover { background: var(--color-primary-hover); }
+        button:focus-visible, a:focus-visible {
+            outline: 3px solid var(--color-focus);
+            outline-offset: 2px;
+        }
+        .dashboard-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 24px;
+        }
+        .dashboard-header h1, .dashboard-header p { margin: 0; }
+        .dashboard-actions {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: flex-end;
+            gap: 8px;
+        }
+        .dashboard-actions form { margin: 0; }
+        .dashboard-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 16px;
+        }
+        .dashboard-card {
+            min-width: 0;
+            padding: clamp(16px, 2vw, 24px);
+            border: 1px solid #d8ded9;
+            border-radius: var(--radius-md);
+            background: var(--color-surface);
+            box-shadow: var(--shadow-card);
+        }
+        .dashboard-card h2 { margin-top: 0; }
+        .dashboard-card ul {
+            display: grid;
+            gap: 10px;
+            margin: 0;
+            padding: 0;
+            list-style: none;
+        }
+        .dashboard-card li {
+            padding: 10px 0;
+            border-bottom: 1px solid #e2e7e3;
+        }
+        .dashboard-card li:last-child { border-bottom: 0; }
+        .dashboard-card a {
+            font-weight: 700;
+            text-decoration-thickness: 2px;
+        }
+        .dashboard-meta {
+            display: block;
+            margin-top: 3px;
+            color: var(--color-muted);
+            font-size: 0.92rem;
+        }
+        .dashboard-count {
+            margin: 0;
+            font-size: clamp(2.5rem, 7vw, 4.5rem);
+            font-weight: 700;
+            line-height: 1;
+            color: var(--color-primary);
+        }
+        .progress-track {
+            width: 100%;
+            height: 16px;
+            overflow: hidden;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-pill);
+            background: #e7ebe8;
+        }
+        .progress-bar {
+            height: 100%;
+            background: var(--color-primary);
+        }
+        .task-section + .task-section {
+            margin-top: 18px;
+            padding-top: 18px;
+            border-top: 1px solid #e2e7e3;
+        }
+        .task-section h3 { margin: 0 0 8px; }
+        .empty-state {
+            padding: 16px;
+            border: 1px dashed var(--color-border);
+            border-radius: var(--radius-sm);
+            background: #f9fbf9;
+        }
+        @media (max-width: 699px) {
+            .dashboard-header {
+                align-items: stretch;
+                flex-direction: column;
+            }
+            .dashboard-actions { justify-content: stretch; }
+            .dashboard-actions a,
+            .dashboard-actions button {
+                flex: 1 1 140px;
+                text-align: center;
+            }
+            .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
+        }
+        @media (min-width: 700px) and (max-width: 1024px) {
+            .dashboard-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                scroll-behavior: auto !important;
+                transition: none !important;
+            }
+        }
+    </style>
+</head>
+<body>
+    <header class="dashboard-header">
+        <div>
+            <h1>個人總覽</h1>
+            <p>{{ username }}</p>
+        </div>
+        <div class="dashboard-actions">
+            <a class="button-link" href="{{ url_for('create_project') }}">＋ 新增專案</a>
+            <form method="post" action="{{ url_for('logout') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit">登出</button>
+            </form>
+        </div>
+    </header>
+
+    {% if not projects %}
+        <section class="dashboard-card empty-state" data-dashboard-card="empty">
+            <h2>開始建立你的第一個專案</h2>
+            <p>建立專案後，就能在這裡查看進度、任務與三日內行程。</p>
+            <a class="button-link" href="{{ url_for('create_project') }}">建立專案</a>
+        </section>
+    {% else %}
+        <main class="dashboard-grid">
+            <section class="dashboard-card" data-dashboard-card="projects">
+                <h2>我的專案</h2>
+                <p class="dashboard-count">{{ projects|length }}</p>
+                <p>目前可存取的專案</p>
+                <a href="{{ url_for('my_projects') }}">查看完整專案列表</a>
+            </section>
+
+            <section class="dashboard-card" data-dashboard-card="progress">
+                <h2>進度總覽</h2>
+                {% if progress_project %}
+                    <p>
+                        <a href="{{ url_for('project_page', project_id=progress_project.id) }}">
+                            {{ progress_project.name }}
+                        </a>
+                    </p>
+                    <p>{{ progress_project.completed_count }}／{{ progress_project.total_count }} 項已完成（{{ progress_project.progress_percent }}%）</p>
+                    <div class="progress-track" role="progressbar"
+                         aria-label="{{ progress_project.name }} 完成進度"
+                         aria-valuemin="0"
+                         aria-valuemax="100"
+                         aria-valuenow="{{ progress_project.progress_percent }}">
+                        <div class="progress-bar" style="width: {{ progress_project.progress_percent }}%"></div>
+                    </div>
+                {% else %}
+                    <p>尚未開啟專案。</p>
+                {% endif %}
+            </section>
+
+            <section class="dashboard-card" data-dashboard-card="tasks">
+                <h2>我的任務</h2>
+                <div class="task-section">
+                    <h3>我負責</h3>
+                    {% if owned_tasks %}
+                        <ul>
+                            {% for task in owned_tasks %}
+                                <li data-task-id="{{ task.id }}">
+                                    <a href="{{ url_for('project_tasks_page', project_id=task.project_id) }}">
+                                        {{ task.title }}
+                                    </a>
+                                    <span class="dashboard-meta">
+                                        {{ task.project_name }}｜{{ task.due_label }}
+                                    </span>
+                                </li>
+                            {% endfor %}
+                        </ul>
+                    {% else %}
+                        <p>目前沒有需要處理的任務。</p>
+                    {% endif %}
+                </div>
+                <div class="task-section">
+                    <h3>等我確認</h3>
+                    {% if review_tasks %}
+                        <ul>
+                            {% for task in review_tasks %}
+                                <li data-task-id="{{ task.id }}">
+                                    <a href="{{ url_for('project_tasks_page', project_id=task.project_id) }}">
+                                        {{ task.title }}
+                                    </a>
+                                    <span class="dashboard-meta">
+                                        {{ task.project_name }}｜{{ task.due_label }}
+                                    </span>
+                                </li>
+                            {% endfor %}
+                        </ul>
+                    {% else %}
+                        <p>目前沒有等你確認的任務。</p>
+                    {% endif %}
+                </div>
+            </section>
+
+            <section class="dashboard-card" data-dashboard-card="schedule">
+                <h2>三日內行程</h2>
+                {% if upcoming_items %}
+                    <ul>
+                        {% for item in upcoming_items %}
+                            <li data-schedule-kind="{{ item.kind }}" data-item-id="{{ item.id }}">
+                                {% if item.kind == 'task' %}
+                                    <a href="{{ url_for('project_tasks_page', project_id=item.project_id) }}">
+                                        {{ item.title }}
+                                    </a>
+                                {% else %}
+                                    <a href="{{ url_for('project_meetings_page', project_id=item.project_id) }}">
+                                        {{ item.title }}
+                                    </a>
+                                {% endif %}
+                                <span class="dashboard-meta">
+                                    {{ item.project_name }}｜{{ item.when_label }}
+                                </span>
+                            </li>
+                        {% endfor %}
+                    </ul>
+                {% else %}
+                    <p>今天到後天沒有截止任務或已定案會議。</p>
+                {% endif %}
+            </section>
+        </main>
     {% endif %}
 </body>
 </html>
@@ -1720,7 +2128,7 @@ INVITATION_PAGE = """
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button type="submit">以 {{ username }} 的帳號加入</button>
     </form>
-    <p><a href="{{ url_for('my_projects') }}">取消並回到我的專案</a></p>
+    <p><a href="{{ url_for('personal_dashboard') }}">取消並回到個人總覽</a></p>
 </body>
 </html>
 """
@@ -1962,7 +2370,7 @@ CALENDAR_PAGE = """
         <a class="button-link button-secondary"
            href="{{ url_for('project_page', project_id=project_id) }}">回到專案</a>
         <a class="button-link button-secondary"
-           href="{{ url_for('my_projects') }}">我的專案</a>
+           href="{{ url_for('personal_dashboard') }}">個人總覽</a>
         <button type="button" id="open-calendar-dialog">＋ 新增</button>
         <form method="post" action="{{ url_for('logout') }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -2555,14 +2963,14 @@ def render_project_page(context, active_page, page_title, content_template, **va
 @app.get("/")
 def home():
     if session.get("user_id") is not None:
-        return redirect(url_for("my_projects"))
+        return redirect(url_for("personal_dashboard"))
     return redirect(url_for("login"))
 
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
     if session.get("user_id") is not None:
-        return redirect(url_for("my_projects"))
+        return redirect(url_for("personal_dashboard"))
 
     error = None
     if request.method == "POST":
@@ -2609,7 +3017,7 @@ def register():
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if session.get("user_id") is not None:
-        return redirect(url_for("my_projects"))
+        return redirect(url_for("personal_dashboard"))
 
     error = None
     if request.method == "POST":
@@ -2642,6 +3050,217 @@ def login():
 def logout():
     session.clear()
     return redirect(url_for("login"))
+
+
+def format_dashboard_date(value):
+    due_date = date.fromisoformat(value)
+    today = date.today()
+    relative_labels = {
+        today: "今天",
+        today + timedelta(days=1): "明天",
+        today + timedelta(days=2): "後天",
+    }
+    return relative_labels.get(due_date, due_date.isoformat())
+
+
+def load_personal_dashboard(db, user_id):
+    projects = db.execute(
+        """
+        SELECT projects.id, projects.name, members.name AS member_name,
+               project_memberships.role
+        FROM project_memberships
+        JOIN projects ON projects.id = project_memberships.project_id
+        JOIN members ON members.id = project_memberships.member_id
+        WHERE project_memberships.user_id = ?
+        ORDER BY projects.id DESC
+        """,
+        (user_id,),
+    ).fetchall()
+
+    progress_project = None
+    if projects:
+        last_project_id = session.get("last_project_id")
+        progress_project_row = next(
+            (project for project in projects
+             if project["id"] == last_project_id),
+            projects[0],
+        )
+        task_counts = db.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   COALESCE(
+                       SUM(CASE WHEN status = '已完成' THEN 1 ELSE 0 END),
+                       0
+                   ) AS completed
+            FROM tasks
+            WHERE project_id = ? AND status != '已取消'
+            """,
+            (progress_project_row["id"],),
+        ).fetchone()
+        total_count = task_counts["total"]
+        completed_count = task_counts["completed"]
+        progress_percent = (
+            round(completed_count * 100 / total_count) if total_count else 0
+        )
+        progress_project = {
+            "id": progress_project_row["id"],
+            "name": progress_project_row["name"],
+            "completed_count": completed_count,
+            "total_count": total_count,
+            "progress_percent": progress_percent,
+        }
+
+    task_rows = db.execute(
+        """
+        SELECT tasks.id, tasks.title, tasks.due_date, tasks.due_time,
+               tasks.status, tasks.owner_id, tasks.reviewer_id,
+               project_memberships.member_id, projects.id AS project_id,
+               projects.name AS project_name
+        FROM project_memberships
+        JOIN projects ON projects.id = project_memberships.project_id
+        JOIN tasks ON tasks.project_id = project_memberships.project_id
+        WHERE project_memberships.user_id = ?
+            AND tasks.status != '已取消'
+            AND tasks.status != '已完成'
+            AND (
+                tasks.owner_id = project_memberships.member_id
+                OR tasks.reviewer_id = project_memberships.member_id
+            )
+        """,
+        (user_id,),
+    ).fetchall()
+
+    owned_tasks = []
+    review_tasks = []
+    for task in task_rows:
+        task_view = {
+            "id": task["id"],
+            "title": task["title"],
+            "project_id": task["project_id"],
+            "project_name": task["project_name"],
+            "due_label": (
+                f"{format_dashboard_date(task['due_date'])}"
+                f"{' ' + task['due_time'] if task['due_time'] else ' 整日'}"
+            ),
+            "sort_key": (
+                task["due_date"],
+                task["due_time"] or "",
+                task["id"],
+            ),
+        }
+        if task["owner_id"] == task["member_id"]:
+            owned_tasks.append(task_view)
+        if task["status"] == "待確認" and task["reviewer_id"] == task["member_id"]:
+            review_tasks.append(task_view)
+
+    owned_tasks.sort(key=lambda task: task["sort_key"])
+    review_tasks.sort(key=lambda task: task["sort_key"])
+
+    today = date.today()
+    schedule_end = today + timedelta(days=3)
+    upcoming_items = []
+    deadline_rows = db.execute(
+        """
+        SELECT tasks.id, tasks.title, tasks.due_date, tasks.due_time,
+               projects.id AS project_id, projects.name AS project_name
+        FROM project_memberships
+        JOIN projects ON projects.id = project_memberships.project_id
+        JOIN tasks ON tasks.project_id = project_memberships.project_id
+        WHERE project_memberships.user_id = ?
+            AND tasks.status != '已取消'
+            AND tasks.due_date >= ?
+            AND tasks.due_date < ?
+        """,
+        (user_id, today.isoformat(), schedule_end.isoformat()),
+    ).fetchall()
+    for task in deadline_rows:
+        due_time = task["due_time"] or "00:00"
+        upcoming_items.append({
+            "kind": "task",
+            "id": task["id"],
+            "title": task["title"],
+            "project_id": task["project_id"],
+            "project_name": task["project_name"],
+            "when_label": (
+                f"{format_dashboard_date(task['due_date'])} "
+                f"{task['due_time'] or '整日'}"
+            ),
+            "sort_key": (task["due_date"], due_time, 0, task["id"]),
+        })
+
+    meeting_rows = db.execute(
+        """
+        SELECT meetings.id, meetings.title, meeting_slots.starts_at,
+               projects.id AS project_id, projects.name AS project_name
+        FROM project_memberships
+        JOIN projects ON projects.id = project_memberships.project_id
+        JOIN meetings ON meetings.project_id = project_memberships.project_id
+        JOIN meeting_slots
+            ON meeting_slots.id = meetings.finalized_slot_id
+            AND meeting_slots.meeting_id = meetings.id
+        WHERE project_memberships.user_id = ?
+            AND meetings.status = '已定案'
+            AND meeting_slots.starts_at >= ?
+            AND meeting_slots.starts_at < ?
+        """,
+        (
+            user_id,
+            today.isoformat() + "T00:00:00",
+            schedule_end.isoformat() + "T00:00:00",
+        ),
+    ).fetchall()
+    for meeting in meeting_rows:
+        starts_at = datetime.fromisoformat(meeting["starts_at"])
+        upcoming_items.append({
+            "kind": "meeting",
+            "id": meeting["id"],
+            "title": meeting["title"],
+            "project_id": meeting["project_id"],
+            "project_name": meeting["project_name"],
+            "when_label": (
+                f"{format_dashboard_date(starts_at.date().isoformat())} "
+                f"{starts_at.strftime('%H:%M')}"
+            ),
+            "sort_key": (
+                starts_at.date().isoformat(),
+                starts_at.strftime("%H:%M"),
+                1,
+                meeting["id"],
+            ),
+        })
+
+    upcoming_items.sort(key=lambda item: item["sort_key"])
+    return {
+        "projects": projects,
+        "progress_project": progress_project,
+        "owned_tasks": owned_tasks,
+        "review_tasks": review_tasks,
+        "upcoming_items": upcoming_items,
+    }
+
+
+def remember_project(project_id):
+    session["last_project_id"] = project_id
+
+
+@app.get("/dashboard")
+@login_required
+def personal_dashboard():
+    user_id = session["user_id"]
+    with closing(connect_db()) as db:
+        user = db.execute(
+            "SELECT username FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if user is None:
+            session.clear()
+            return redirect(url_for("login"))
+        dashboard = load_personal_dashboard(db, user_id)
+
+    return render_template_string(
+        DASHBOARD_PAGE,
+        username=user["username"],
+        **dashboard,
+    )
 
 
 @app.get("/projects")
@@ -2900,6 +3519,7 @@ def project_page(project_id):
     with closing(connect_db()) as db, db:
         context = load_project_context(db, project_id)
 
+    remember_project(project_id)
     total = context["total_task_count"]
     completed = context["completed_task_count"]
     progress_percent = round(completed * 100 / total) if total else 0
@@ -2950,6 +3570,7 @@ def project_tasks_page(project_id):
             db, project_id, selected_member_id
         )
 
+    remember_project(project_id)
     return render_project_page(
         context,
         "tasks",
@@ -3396,6 +4017,7 @@ def project_calendar(project_id):
         membership = get_project_membership(
             db, project_id, session["user_id"]
         )
+        remember_project(project_id)
 
         members = db.execute(
             """
