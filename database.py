@@ -50,6 +50,7 @@ class PostgresConnection:
         self._connection = psycopg.connect(
             database_url,
             row_factory=row_factory,
+            connect_timeout=10,
         )
         self.backend = "postgresql"
 

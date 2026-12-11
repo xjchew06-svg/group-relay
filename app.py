@@ -571,6 +571,12 @@ PAGE = """
                 width: 100%;
             }
         }
+    body {background:var(--color-bg);color:var(--color-text);}
+        a {color:inherit;} body > form, #members fieldset {background:var(--color-surface);border:1px solid var(--color-border);border-radius:12px;padding:20px;margin:16px 0;min-width:0;}
+        input:not([type=radio]):not([type=checkbox]),select,textarea {padding:10px;border:1px solid var(--color-border);border-radius:8px;background:var(--color-surface);color:var(--color-text);min-height:44px;}
+        button {background:var(--color-primary);color:white;border:1px solid var(--color-border);border-radius:8px;cursor:pointer;}
+        #members {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;} #members fieldset {margin:0 0 16px;} #members legend {font-weight:600;}
+        @media(max-width:650px){ #members{grid-template-columns:1fr;}body > form{padding:14px;}}
     </style>
 </head>
 <body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
@@ -1988,17 +1994,20 @@ AUTH_PAGE = """
         .theme-option .theme-check { position: absolute; top: 8px; color: white; background: #222; font-size: .75rem; }
         fieldset.field { border: 0; padding: 0; min-width: 0; }
         @media (max-width: 760px) { .auth-layout { grid-template-columns: minmax(0, 1fr); } .preview-card { padding: 20px; } }
+ .auth-layout {display:block;max-width:440px;margin:32px auto;box-shadow:none;overflow:visible;}
+.auth-card {border:1px solid var(--color-border);border-radius:12px;}
+.auth-card h2 {text-align:center;} .theme-options {grid-template-columns:repeat(5,minmax(0,1fr));}
+.password-toggle,button {color:var(--color-button-text);}
+.theme-option:has(input:checked) {background:var(--color-accent);}
 </style>
 </head>
 <body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
     <main class="auth-shell">
-        <header class="auth-header">
-            <h1>小組接力</h1>
-            <p>把小組分工、交件和約時間放在同一個地方。</p>
-        </header>
+<header class="relay-nav"><a href="{{ url_for('home') }}"><strong>小組接力</strong></a><nav aria-label="帳號"><a href="{{ url_for('login') }}">登入</a><a class="relay-cta" href="{{ url_for('register') }}">註冊</a></nav></header>
         <div class="auth-layout">
             <section class="auth-card">
                 <h2>{{ title }}</h2>
+                {% if invitation %}<div class="relay-invite"><strong>受邀加入：{{ invitation.project_name }}</strong><p>加入身分：團隊成員 · {{ invitation.member_name }}</p><small>登入或註冊後，請確認身分再加入。</small></div>{% endif %}
                 {% if form_error %}<p role="alert">{{ form_error }}</p>{% endif %}
                 <form method="post">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -2058,18 +2067,7 @@ AUTH_PAGE = """
                     <p class="auth-switch">還沒有帳號？<a href="{{ url_for('register') }}">註冊</a></p>
                 {% endif %}
             </section>
-            <aside class="preview-card" aria-label="產品功能預覽">
-                <span class="preview-chip">GROUP RELAY · 小組接力</span>
-                <h2>合作有方向，進度看得見。</h2>
-                <p class="preview-intro">把任務分工、交件進度、行事曆與約時間整合在同一個地方。</p>
-                <div class="preview-task">
-                    <strong>期末專案 · 示範資料</strong>
-                    <p>團隊進度 75%</p><div class="preview-progress"><span></span></div>
-                    <p>✓ 資料蒐集 · 已完成</p><p>✓ 報告撰寫 · 已完成</p>
-                    <p>○ 完成簡報初稿 · 明天截止</p>
-                    <hr><p>下一次小組討論 · 明天 14:00</p>
-                </div>
-            </aside>
+
         </div>
     </main>
     <script>
@@ -3015,10 +3013,10 @@ INVITATION_PAGE = """
     <style>
     * { box-sizing: border-box; } body { margin: 0; padding: 24px 12px; font: 16px/1.6 system-ui,sans-serif; background: #f4f5fa; color: #202238; }
     main { max-width: 480px; margin: 5vh auto; background: white; border-radius: 20px; overflow: hidden; box-shadow: 0 12px 40px #20223818; }
-    header { background: #43316b; color: white; padding: 28px; } header h1 { font-size: 1.7rem; margin: 12px 0; } header p { margin: 0; }
+    header { background: white; color: #262626; padding: 24px; border-bottom:1px solid #ddd; } header h1 { font-size: 1.7rem; margin: 12px 0; } header p { margin: 0; }
     section { padding: 24px; } .project { background: #f4f5fa; border-radius: 12px; padding: 16px; overflow-wrap: anywhere; }
-    a,button { color: #43316b; } .action,button { display: block; width: 100%; padding: 12px; margin: 12px 0; border: 1px solid #43316b; border-radius: 10px; font: inherit; text-align: center; text-decoration: none; cursor: pointer; background: white; }
-    .primary { background: #43316b; color: white; } .cancel { display: block; text-align: center; margin-top: 20px; }
+    a,button { color: #262626; } .action,button { display: block; width: 100%; padding: 12px; margin: 12px 0; border: 1px solid #d4d4d4; border-radius: 10px; font: inherit; text-align: center; text-decoration: none; cursor: pointer; background: white; }
+    .primary { background: #262626; color: white; } .cancel { display: block; text-align: center; margin-top: 20px; }
     </style>
 </head>
 <body>
@@ -3038,7 +3036,7 @@ INVITATION_PAGE = """
     <p>請先登入或註冊，再確認加入專案。</p>
     <a class="action primary" href="{{ url_for('login') }}">登入</a><a class="action" href="{{ url_for('register') }}">註冊</a>
     {% endif %}
-    <p><a class="cancel" href="{{ url_for('personal_dashboard') }}">取消並回到個人總覽</a></p></section></main>
+    <p><a class="cancel" href="{{ url_for('home', cancel_invite=1) }}">回到首頁</a></p></section></main>
 </body>
 </html>
 """
@@ -3899,11 +3897,34 @@ def render_project_page(context, active_page, page_title, content_template, **va
     )
 
 
+HOME_PAGE = """
+<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小組接力</title><style>
+*{box-sizing:border-box}body{margin:0;background:#fafafa;color:#262626;font:16px/1.6 system-ui,sans-serif}main{max-width:1040px;margin:auto;padding:20px}h1{font-size:clamp(32px,5vw,54px);line-height:1.2;margin:12px 0}p{color:#626262}.hero{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:center;padding:48px 0}.sample{background:white;border:1px solid #ddd;border-radius:12px;padding:24px}.sample p{border-top:1px solid #eee;padding-top:10px}.progress{height:6px;background:#eee;border-radius:6px;overflow:hidden}.progress span{display:block;width:75%;height:100%;background:#525252}.features{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;border-top:1px solid #ddd;padding:24px 0}.features p{font-size:14px}@media(max-width:650px){.hero{grid-template-columns:1fr;gap:24px;padding:24px 0}.features{grid-template-columns:1fr 1fr}}
+</style></head><body><main><header class="relay-nav"><a href="{{ url_for('home') }}"><strong>小組接力</strong></a><nav aria-label="帳號"><a href="{{ url_for('login') }}">登入</a><a class="relay-cta" href="{{ url_for('register') }}">註冊</a></nav></header><section class="hero"><div><small>GROUP RELAY</small><h1>讓合作更簡單。</h1><p>分配任務、掌握進度、安排時間。讓團隊的每一步都有方向。</p><a class="relay-cta" href="{{ url_for('register') }}">開始使用 →</a></div><div class="sample"><small>工作空間預覽 · 示範資料</small><h2>期末專案</h2><p>團隊進度 75%</p><div class="progress"><span></span></div><p>✓ 資料整理 · 已完成</p><p>○ 簡報製作 · 進行中</p><p>小組討論 · 明天 14:00</p></div></section><section class="features"><div><strong>任務分工</strong><p>清楚掌握每個人的工作。</p></div><div><strong>進度追蹤</strong><p>了解團隊目前的進度。</p></div><div><strong>整合行事曆</strong><p>集中管理重要日期。</p></div><div><strong>共同約時間</strong><p>找到適合大家的時段。</p></div></section></main></body></html>
+"""
+
 @app.get("/")
 def home():
+    if request.args.get("cancel_invite") == "1":
+        session.pop("_next", None)
+        return render_template_string(HOME_PAGE)
     if session.get("user_id") is not None:
         return redirect(url_for("personal_dashboard"))
-    return redirect(url_for("login"))
+    return render_template_string(HOME_PAGE)
+
+
+def pending_invitation():
+    path = session.get("_next", "")
+    match = re.fullmatch(r"/invites/([A-Za-z0-9_-]+)", path)
+    if not match:
+        return None
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    with closing(connect_db()) as db:
+        return db.execute("""SELECT projects.name AS project_name, members.name AS member_name
+            FROM project_invitations JOIN projects ON projects.id = project_invitations.project_id
+            JOIN members ON members.id = project_invitations.member_id AND members.project_id = projects.id
+            WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?""",
+            (hash_invitation_token(match.group(1)), now)).fetchone()
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -3956,6 +3977,7 @@ def register():
 
     return render_template_string(
         AUTH_PAGE,
+        invitation=pending_invitation(),
         mode="register",
         title="註冊",
         theme=theme_context(selected_theme),
@@ -3996,6 +4018,7 @@ def login():
 
     return render_template_string(
         AUTH_PAGE,
+        invitation=pending_invitation(),
         mode="login",
         title="登入",
         theme=theme_context(DEFAULT_THEME),
@@ -5752,10 +5775,13 @@ PHASE2_SCRIPT = r"""
 </script>
 """
 
+RELAY_DESIGN = '<style id="relay-design">\nbody {font-family: system-ui, -apple-system, "Noto Sans TC", sans-serif;}\nbody :is(input,select,textarea) {color:var(--color-text, #262626);}\nbody[style*="--color-bg: #121517"] :is(a,.project-card h2,.status) {color:#f4f6f5;}\nbody[style*="--color-bg: #121517"] {color-scheme:dark;}\nbody[style*="--color-bg: #121517"] :is(input,select,textarea) {background:var(--color-surface);}\nbody[style*="--color-bg: #121517"] :is(button,.project-nav a) {border-color:var(--color-border);}\n.relay-nav {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 0;border-bottom:1px solid var(--color-border,#ddd);margin-bottom:24px;}\n.relay-nav a {text-decoration:none;color:inherit;}\n.relay-nav nav {display:flex;align-items:center;gap:16px;}\n.relay-nav .relay-cta,.relay-cta {display:inline-block;background:#262626;color:white!important;border-radius:8px;padding:10px 16px;text-decoration:none;}\n.relay-invite {padding:14px;border:1px solid var(--color-border,#ddd);border-radius:10px;background:var(--color-bg,#f7f7f7);overflow-wrap:anywhere;}\n</style>'
+
 @app.after_request
 def add_phase2_interactions(response):
-    if response.status_code == 200 and response.mimetype == "text/html" and not response.direct_passthrough:
+    if response.mimetype == "text/html" and not response.direct_passthrough:
         html = response.get_data(as_text=True)
+        html = html.replace("</head>", RELAY_DESIGN + "</head>", 1)
         if "</body>" in html:
             response.set_data(html.replace("</body>", PHASE2_SCRIPT + "</body>", 1))
     if response.mimetype == "text/html":

@@ -396,8 +396,9 @@ class AuthAccessTests(unittest.TestCase):
         app = self.module.app
         anonymous = app.test_client()
         login_redirect = anonymous.get("/")
-        self.assertEqual(login_redirect.status_code, 302)
-        self.assertTrue(login_redirect.headers["Location"].endswith("/login"))
+        self.assertEqual(login_redirect.status_code, 200)
+        self.assertIn('href="/login"', login_redirect.get_data(as_text=True))
+        self.assertIn('href="/register"', login_redirect.get_data(as_text=True))
 
         alice = app.test_client()
         self.assertEqual(self.register(alice, "alice").status_code, 200)
@@ -513,6 +514,8 @@ class AuthAccessTests(unittest.TestCase):
         landing = bob.get(invitation_path)
         self.assertEqual(landing.status_code, 200)
         self.assertIn('href="/register"', landing.get_data(as_text=True))
+        self.assertIn("Shared Project", bob.get("/login").get_data(as_text=True))
+        self.assertIn("Shared Project", bob.get("/register").get_data(as_text=True))
         wrong_account = self.register(bob, "wrong-invite-account")
         self.assertIn("wrong-invite-account", wrong_account.get_data(as_text=True))
         switched = bob.post(invitation_path + "/switch", data={
@@ -1096,26 +1099,15 @@ class AuthAccessTests(unittest.TestCase):
         self.assertIn("黑色", register_page)
         self.assertIn("綠色", register_page)
         self.assertIn("password-toggle", register_page)
-        self.assertIn(
-            "把小組分工、交件和約時間放在同一個地方。",
-            register_page,
-        )
-        self.assertIn(
-            "@media (max-width: 1024px)",
-            register_page,
-        )
-        self.assertIn(
-            "grid-template-columns: minmax(0, 1fr)",
-            register_page,
-        )
-        self.assertIn(
-            "完成簡報初稿",
-            register_page,
-        )
-        self.assertIn(
-            "產品功能預覽",
-            register_page,
-        )
+        home_page = alice.get("/").get_data(as_text=True)
+        self.assertIn("工作空間預覽", home_page)
+        self.assertIn("讓合作更簡單。", home_page)
+        self.assertIn('href="/login"', home_page)
+        self.assertIn('href="/register"', home_page)
+        self.assertNotIn("工作空間預覽", register_page)
+        self.assertNotIn('class="preview-card"', register_page)
+        self.assertIn("@media (max-width: 760px)", register_page)
+        self.assertIn("grid-template-columns: minmax(0, 1fr)", register_page)
         self.assertIn(
             "body.style.setProperty(\"--color-primary\", theme.primary)",
             register_page,
