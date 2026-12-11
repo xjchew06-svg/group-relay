@@ -81,8 +81,11 @@ CREATE TABLE IF NOT EXISTS users (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    theme TEXT NOT NULL DEFAULT 'blue'
 );
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'blue';
 
 CREATE TABLE IF NOT EXISTS project_memberships (
     project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

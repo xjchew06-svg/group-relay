@@ -9,6 +9,7 @@ import unittest
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from werkzeug.security import generate_password_hash
 
 
 class AuthAccessTests(unittest.TestCase):
@@ -44,6 +45,27 @@ class AuthAccessTests(unittest.TestCase):
                     status TEXT NOT NULL DEFAULT '待認領'
                 )
                 """
+            )
+            db.execute(
+                """
+                CREATE TABLE users (
+                    id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                """
+                INSERT INTO users (username, password_hash, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (
+                    "legacy-blue",
+                    generate_password_hash("correct-horse-battery-legacy"),
+                    "2026-12-01T00:00:00+00:00",
+                ),
             )
             cls.legacy_project_id = db.execute(
                 "INSERT INTO projects (name) VALUES ('Legacy Unassigned')"
@@ -92,13 +114,14 @@ class AuthAccessTests(unittest.TestCase):
         self.assertIsNotNone(match, f"CSRF token missing from {path}")
         return match.group(1)
 
-    def register(self, client, username):
+    def register(self, client, username, theme="blue"):
         return client.post(
             "/register",
             data={
                 "csrf_token": self.csrf_token(client, "/register"),
                 "username": username,
                 "password": f"correct-horse-battery-{username}",
+                "theme": theme,
             },
             follow_redirects=True,
         )
@@ -1052,6 +1075,452 @@ class AuthAccessTests(unittest.TestCase):
             alice.get("/dashboard").status_code,
             200,
         )
+
+    def test_auth_themes_persist_and_legacy_accounts_default_to_blue(self):
+        app = self.module.app
+        alice = app.test_client()
+        bob = app.test_client()
+
+        register_page = alice.get("/register").get_data(as_text=True)
+        self.assertIn("藍色", register_page)
+        self.assertIn("紫色", register_page)
+        self.assertIn("粉色", register_page)
+        self.assertIn("黑色", register_page)
+        self.assertIn("綠色", register_page)
+        self.assertIn("password-toggle", register_page)
+        self.assertIn(
+            "把小組分工、交件和約時間放在同一個地方。",
+            register_page,
+        )
+        self.assertIn(
+            "@media (max-width: 1024px)",
+            register_page,
+        )
+        self.assertIn(
+            "grid-template-columns: minmax(0, 1fr)",
+            register_page,
+        )
+        self.assertIn(
+            "完成簡報初稿",
+            register_page,
+        )
+        self.assertIn(
+            "preview-task-short",
+            register_page,
+        )
+        self.assertIn(
+            "body.style.setProperty(\"--color-primary\", theme.primary)",
+            register_page,
+        )
+        self.assertIn("--swatch: #2563EB", register_page)
+        self.assertIn("--swatch: #171717", register_page)
+        self.assertIn("--swatch-border: #737373", register_page)
+        self.assertIn("theme-check", register_page)
+        invalid_registration = alice.post(
+            "/register",
+            data={
+                "csrf_token": self.csrf_token(alice, "/register"),
+                "username": "x",
+                "password": "short",
+                "theme": "blue",
+            },
+        )
+        self.assertIn(
+            "aria-invalid=\"true\"",
+            invalid_registration.get_data(as_text=True),
+        )
+
+        alice_registration = self.register(
+            alice,
+            "theme-alice",
+            theme="purple",
+        )
+        self.assertEqual(alice_registration.status_code, 200)
+        self.assertEqual(alice_registration.request.path, "/dashboard")
+        self.assertIn(
+            "--color-primary: #6a3a7a",
+            alice_registration.get_data(as_text=True),
+        )
+
+        bob_registration = self.register(
+            bob,
+            "theme-bob",
+            theme="green",
+        )
+        self.assertEqual(bob_registration.status_code, 200)
+        self.assertIn(
+            "--color-primary: #23825d",
+            bob_registration.get_data(as_text=True),
+        )
+
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            alice_theme = db.execute(
+                "SELECT theme FROM users WHERE username = ?",
+                ("theme-alice",),
+            ).fetchone()[0]
+            bob_theme = db.execute(
+                "SELECT theme FROM users WHERE username = ?",
+                ("theme-bob",),
+            ).fetchone()[0]
+            legacy_theme = db.execute(
+                "SELECT theme FROM users WHERE username = ?",
+                ("legacy-blue",),
+            ).fetchone()[0]
+        self.assertEqual(alice_theme, "purple")
+        self.assertEqual(bob_theme, "green")
+        self.assertEqual(legacy_theme, "blue")
+
+        alice_logout = alice.post(
+            "/logout",
+            data={"csrf_token": self.csrf_token(alice, "/dashboard")},
+        )
+        self.assertEqual(alice_logout.status_code, 302)
+        alice_relogin = app.test_client()
+        alice_login = alice_relogin.post(
+            "/login",
+            data={
+                "csrf_token": self.csrf_token(alice_relogin, "/login"),
+                "username": "theme-alice",
+                "password": "correct-horse-battery-theme-alice",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(alice_login.request.path, "/dashboard")
+        self.assertIn(
+            "--color-primary: #6a3a7a",
+            alice_login.get_data(as_text=True),
+        )
+        quick_theme_response = alice_relogin.post(
+            "/account/theme",
+            data={
+                "csrf_token": self.csrf_token(
+                    alice_relogin,
+                    "/dashboard",
+                ),
+                "theme": "pink",
+            },
+        )
+        self.assertEqual(quick_theme_response.status_code, 200)
+        self.assertEqual(
+            quick_theme_response.get_json(),
+            {"theme": "pink"},
+        )
+        quick_dashboard_html = alice_relogin.get("/dashboard").get_data(
+            as_text=True
+        )
+        quick_account_html = alice_relogin.get("/account").get_data(
+            as_text=True
+        )
+        self.assertIn("--color-primary: #a83e72", quick_dashboard_html)
+        self.assertIn("主題色：粉色", quick_dashboard_html)
+        self.assertRegex(
+            quick_account_html,
+            r'value="pink"\s+checked',
+        )
+        self.assertIn(
+            "--color-primary: #a83e72",
+            quick_account_html,
+        )
+        quick_reloaded = app.test_client()
+        quick_relogin = quick_reloaded.post(
+            "/login",
+            data={
+                "csrf_token": self.csrf_token(quick_reloaded, "/login"),
+                "username": "theme-alice",
+                "password": "correct-horse-battery-theme-alice",
+            },
+            follow_redirects=True,
+        )
+        self.assertIn(
+            "--color-primary: #a83e72",
+            quick_relogin.get_data(as_text=True),
+        )
+        failed_theme = alice_relogin.post(
+            "/account/theme",
+            data={
+                "csrf_token": self.csrf_token(
+                    alice_relogin,
+                    "/dashboard",
+                ),
+                "theme": "not-a-theme",
+            },
+        )
+        self.assertEqual(failed_theme.status_code, 400)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT theme FROM users WHERE username = ?",
+                    ("theme-alice",),
+                ).fetchone()[0],
+                "pink",
+            )
+        quick_dashboard_html = alice_relogin.get("/dashboard").get_data(
+            as_text=True
+        )
+        self.assertIn("body.style.setProperty(name, value)", quick_dashboard_html)
+        self.assertIn("applyTheme(previousTheme)", quick_dashboard_html)
+        self.assertIn("主題儲存失敗，請稍後再試", quick_dashboard_html)
+        alice_project_path, _ = self.create_project(
+            alice_relogin,
+            "Theme Project",
+            ["Theme Alice"],
+        )
+        for page_path in (
+            "/dashboard",
+            "/projects",
+            alice_project_path,
+            f"{alice_project_path}/tasks",
+            f"{alice_project_path}/meetings",
+            f"{alice_project_path}/calendar",
+        ):
+            page_html = alice_relogin.get(page_path).get_data(as_text=True)
+            self.assertIn(
+                "--color-primary: #a83e72",
+                page_html,
+                page_path,
+            )
+
+        theme_expectations = {
+            "blue": "#2563EB",
+            "purple": "#6a3a7a",
+            "pink": "#a83e72",
+            "black": "#171717",
+            "green": "#23825d",
+        }
+        for theme_name, primary_color in theme_expectations.items():
+            settings_response = alice_relogin.post(
+                "/account",
+                data={
+                    "csrf_token": self.csrf_token(
+                        alice_relogin,
+                        "/account",
+                    ),
+                    "theme": theme_name,
+                },
+                follow_redirects=True,
+            )
+            self.assertEqual(settings_response.status_code, 200)
+            settings_html = settings_response.get_data(as_text=True)
+            self.assertIn("主題設定已儲存", settings_html)
+            self.assertIn(f"--color-primary: {primary_color}", settings_html)
+            self.assertIn("theme-check", settings_html)
+            self.assertIn("✓", settings_html)
+            if theme_name == "black":
+                self.assertIn("--color-bg: #121517", settings_html)
+                self.assertIn("--color-text: #f4f6f5", settings_html)
+                self.assertIn("--swatch-border: #737373", settings_html)
+
+            dashboard_html = alice_relogin.get("/dashboard").get_data(
+                as_text=True
+            )
+            calendar_html = alice_relogin.get(
+                f"{alice_project_path}/calendar"
+            ).get_data(as_text=True)
+            self.assertIn(
+                f"--color-primary: {primary_color}",
+                dashboard_html,
+            )
+            self.assertIn(
+                f"--color-primary: {primary_color}",
+                calendar_html,
+            )
+
+            reloaded = app.test_client()
+            login_response = reloaded.post(
+                "/login",
+                data={
+                    "csrf_token": self.csrf_token(reloaded, "/login"),
+                    "username": "theme-alice",
+                    "password": "correct-horse-battery-theme-alice",
+                },
+                follow_redirects=True,
+            )
+            self.assertEqual(login_response.request.path, "/dashboard")
+            self.assertIn(
+                f"--color-primary: {primary_color}",
+                login_response.get_data(as_text=True),
+            )
+
+        legacy_client = app.test_client()
+        legacy_login = legacy_client.post(
+            "/login",
+            data={
+                "csrf_token": self.csrf_token(legacy_client, "/login"),
+                "username": "legacy-blue",
+                "password": "correct-horse-battery-legacy",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(legacy_login.request.path, "/dashboard")
+        self.assertIn(
+            "--color-primary: #2563EB",
+            legacy_login.get_data(as_text=True),
+        )
+
+    def test_dashboard_items_jump_to_their_exact_project_and_id(self):
+        app = self.module.app
+        alice = app.test_client()
+        charlie = app.test_client()
+        self.assertEqual(
+            self.register(alice, "jump-alice").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.register(charlie, "jump-charlie").status_code,
+            200,
+        )
+
+        first_project_path, first_project_id = self.create_project(
+            alice,
+            "First Jump Project",
+            ["Alice"],
+        )
+        second_project_path, second_project_id = self.create_project(
+            alice,
+            "Second Jump Project",
+            ["Alice"],
+        )
+        first_due_date = (date.today() + timedelta(days=1)).isoformat()
+        second_due_date = (date.today() + timedelta(days=2)).isoformat()
+
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
+            first_member_id = db.execute(
+                "SELECT id FROM members WHERE project_id = ?",
+                (first_project_id,),
+            ).fetchone()[0]
+            second_member_id = db.execute(
+                "SELECT id FROM members WHERE project_id = ?",
+                (second_project_id,),
+            ).fetchone()[0]
+            first_task_id = db.execute(
+                """
+                INSERT INTO tasks
+                    (project_id, title, due_date, status, owner_id)
+                VALUES (?, '完成簡報', ?, '進行中', ?)
+                """,
+                (first_project_id, first_due_date, first_member_id),
+            ).lastrowid
+            second_task_id = db.execute(
+                """
+                INSERT INTO tasks
+                    (project_id, title, due_date, status, owner_id)
+                VALUES (?, '完成簡報', ?, '進行中', ?)
+                """,
+                (second_project_id, second_due_date, second_member_id),
+            ).lastrowid
+            meeting_result = db.execute(
+                """
+                INSERT INTO meetings
+                    (project_id, title, organizer_id, status)
+                VALUES (?, '完成簡報', ?, '已定案')
+                RETURNING id
+                """,
+                (second_project_id, second_member_id),
+            )
+            meeting_id = meeting_result.fetchone()[0]
+            meeting_result.close()
+            meeting_start = (
+                datetime.now() + timedelta(days=2)
+            ).replace(hour=15, minute=0, second=0, microsecond=0)
+            slot_result = db.execute(
+                """
+                INSERT INTO meeting_slots (meeting_id, starts_at, ends_at)
+                VALUES (?, ?, ?) RETURNING id
+                """,
+                (
+                    meeting_id,
+                    meeting_start.isoformat(),
+                    (meeting_start + timedelta(hours=1)).isoformat(),
+                ),
+            )
+            slot_id = slot_result.fetchone()[0]
+            slot_result.close()
+            db.execute(
+                "UPDATE meetings SET finalized_slot_id = ? WHERE id = ?",
+                (slot_id, meeting_id),
+            )
+            db.execute(
+                "INSERT INTO meeting_participants (meeting_id, member_id) VALUES (?, ?)",
+                (meeting_id, second_member_id),
+            )
+
+        dashboard_html = alice.get("/dashboard").get_data(as_text=True)
+        first_task_link = (
+            f"{first_project_path}/tasks?task_id={first_task_id}"
+        )
+        second_task_link = (
+            f"{second_project_path}/tasks?task_id={second_task_id}"
+        )
+        self.assertIn(f'href="{first_task_link}"', dashboard_html)
+        self.assertIn(f'href="{second_task_link}"', dashboard_html)
+        self.assertIn(
+            f"month={second_due_date[:7]}&amp;day={second_due_date}"
+            f"&amp;item_kind=task&amp;item_id={second_task_id}",
+            dashboard_html,
+        )
+        self.assertIn(
+            f"month={meeting_start:%Y-%m}&amp;day={meeting_start:%Y-%m-%d}"
+            f"&amp;item_kind=meeting&amp;item_id={meeting_id}",
+            dashboard_html,
+        )
+
+        first_task_page = alice.get(first_task_link)
+        second_task_page = alice.get(second_task_link)
+        self.assertEqual(first_task_page.status_code, 200)
+        self.assertEqual(second_task_page.status_code, 200)
+        self.assertIn(
+            f'id="task-{first_task_id}"',
+            first_task_page.get_data(as_text=True),
+        )
+        self.assertIn(
+            f'id="task-{second_task_id}"',
+            second_task_page.get_data(as_text=True),
+        )
+
+        calendar_path = (
+            f"{second_project_path}/calendar"
+            f"?month={second_due_date[:7]}&day={second_due_date}"
+            f"&item_kind=task&item_id={second_task_id}"
+        )
+        calendar_page = alice.get(calendar_path)
+        self.assertEqual(calendar_page.status_code, 200)
+        calendar_html = calendar_page.get_data(as_text=True)
+        self.assertIn(
+            f'id="calendar-item-task-{second_task_id}"',
+            calendar_html,
+        )
+        self.assertIn(
+            "calendar-item.is-targeted",
+            calendar_html,
+        )
+
+        meeting_calendar_path = (
+            f"{second_project_path}/calendar"
+            f"?month={meeting_start:%Y-%m}&day={meeting_start:%Y-%m-%d}"
+            f"&item_kind=meeting&item_id={meeting_id}"
+        )
+        meeting_calendar_page = alice.get(meeting_calendar_path)
+        self.assertEqual(meeting_calendar_page.status_code, 200)
+        self.assertIn(
+            f'id="calendar-item-meeting-{meeting_id}"',
+            meeting_calendar_page.get_data(as_text=True),
+        )
+
+        unavailable = charlie.get(
+            f"{first_project_path}/tasks?task_id={first_task_id}"
+        )
+        self.assertEqual(unavailable.status_code, 404)
+        unavailable_html = unavailable.get_data(as_text=True)
+        self.assertIn("找不到指定項目", unavailable_html)
+        self.assertIn("/dashboard", unavailable_html)
+
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
+            db.execute("DELETE FROM tasks WHERE id = ?", (first_task_id,))
+        removed = alice.get(
+            f"{first_project_path}/tasks?task_id={first_task_id}"
+        )
+        self.assertEqual(removed.status_code, 404)
+        self.assertIn("找不到指定項目", removed.get_data(as_text=True))
 
 
 if __name__ == "__main__":

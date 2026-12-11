@@ -45,9 +45,52 @@ app.config.update(
 )
 CSRFProtect(app)
 
+
+@app.errorhandler(404)
+def not_found(error):
+    if request.args.get("task_id") or request.args.get("item_id"):
+        return render_template_string(
+            TARGET_NOT_FOUND_PAGE,
+            description=error.description,
+        ), 404
+    return error.get_response()
+
 # 資料庫會建立在 app.py 旁邊。
 DB_PATH = Path(__file__).with_name("group_relay.db")
 DATABASE_URL = database_url_from_environment(os.environ)
+THEMES = {
+    "blue": {
+        "label": "藍色",
+        "primary": "#2563EB",
+        "primary_hover": "#1D4ED8",
+        "accent": "#dceeff",
+    },
+    "purple": {
+        "label": "紫色",
+        "primary": "#6a3a7a",
+        "primary_hover": "#4f275b",
+        "accent": "#f2e3f8",
+    },
+    "pink": {
+        "label": "粉色",
+        "primary": "#a83e72",
+        "primary_hover": "#7d2954",
+        "accent": "#fde3ef",
+    },
+    "black": {
+        "label": "黑色",
+        "primary": "#171717",
+        "primary_hover": "#2A2A2A",
+        "accent": "#30363a",
+    },
+    "green": {
+        "label": "綠色",
+        "primary": "#23825d",
+        "primary_hover": "#176344",
+        "accent": "#dff3e5",
+    },
+}
+DEFAULT_THEME = "blue"
 
 
 def connect_db():
@@ -56,6 +99,68 @@ def connect_db():
 
 def hash_invitation_token(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def normalize_theme(value):
+    return value if value in THEMES else DEFAULT_THEME
+
+
+def get_user_theme(db, user_id):
+    user = db.execute(
+        "SELECT theme FROM users WHERE id = ?", (user_id,)
+    ).fetchone()
+    return normalize_theme(user["theme"] if user and user["theme"] else None)
+
+
+def save_user_theme(db, user_id, theme_name):
+    if theme_name not in THEMES:
+        raise ValueError("Invalid theme")
+    result = db.execute(
+        "UPDATE users SET theme = ? WHERE id = ?",
+        (theme_name, user_id),
+    )
+    if result.rowcount != 1:
+        raise LookupError("User not found")
+
+
+def theme_context(theme_name):
+    theme_name = normalize_theme(theme_name)
+    theme = THEMES[theme_name]
+    is_dark = theme_name == "black"
+    return {
+        "theme_name": theme_name,
+        "theme_label": theme["label"],
+        "primary": theme["primary"],
+        "primary_hover": theme["primary_hover"],
+        "accent": theme["accent"],
+        "swatch_border": "#737373" if theme_name == "black" else theme["primary"],
+        "bg": "#121517" if is_dark else "#f7f8f5",
+        "surface": "#20252a" if is_dark else "#ffffff",
+        "text": "#f4f6f5" if is_dark else "#18231b",
+        "muted": "#bdc6bf" if is_dark else "#526157",
+        "border": "#596268" if is_dark else "#aeb8b1",
+        "button_text": "#ffffff",
+        "focus": "#8bc2ff" if is_dark else "#0b65c2",
+    }
+
+
+def theme_options():
+    return [
+        {
+            "name": name,
+            "label": values["label"],
+            "color": values["primary"],
+            "swatch_border": "#737373" if name == "black" else values["primary"],
+        }
+        for name, values in THEMES.items()
+    ]
+
+
+def all_theme_contexts():
+    return {
+        name: theme_context(name)
+        for name in THEMES
+    }
 
 
 def get_project_membership(db, project_id, user_id):
@@ -200,9 +305,17 @@ def initialize_sqlite():
                 id INTEGER PRIMARY KEY,
                 username TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                theme TEXT NOT NULL DEFAULT 'blue'
             )
         """)
+        user_columns = {
+            column[1] for column in db.execute("PRAGMA table_info(users)")
+        }
+        if "theme" not in user_columns:
+            db.execute(
+                "ALTER TABLE users ADD COLUMN theme TEXT NOT NULL DEFAULT 'blue'"
+            )
         db.execute("""
             CREATE TABLE IF NOT EXISTS project_memberships (
                 project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -454,7 +567,7 @@ PAGE = """
         }
     </style>
 </head>
-<body>
+<body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
     <h1>小組接力</h1>
     {% if current_username %}
         <form method="post" action="{{ url_for('logout') }}">
@@ -479,6 +592,7 @@ PAGE = """
                                     project_id=project_id,
                                     member_id=selected_member_id) }}">行事曆</a>
                 <a href="{{ url_for('personal_dashboard') }}">個人總覽</a>
+                <a href="{{ url_for('account_settings') }}">帳號設定</a>
             </nav>
         </header>
 
@@ -855,7 +969,9 @@ TASK_LIST_TEMPLATE = """
 {% if tasks %}
     <div class="task-grid">
     {% for task in tasks %}
-        <article class="task-card">
+        <article class="task-card" id="task-{{ task.id }}"
+                 data-task-id="{{ task.id }}"
+                 tabindex="-1">
             <h3>{{ task.title }}</h3>
             <dl class="task-details">
                 <dt>負責人</dt>
@@ -1012,7 +1128,7 @@ PROJECT_LAYOUT = """
         }
         button {
             border: 1px solid var(--color-primary);
-            color: #ffffff;
+            color: var(--color-button-text);
             background: var(--color-primary);
             cursor: pointer;
         }
@@ -1100,6 +1216,11 @@ PROJECT_LAYOUT = """
             box-shadow: var(--shadow-card);
         }
         .task-card h3 { margin-top: 0; overflow-wrap: anywhere; }
+        .task-card.is-targeted {
+            border-color: var(--color-primary);
+            box-shadow: 0 0 0 3px var(--color-accent),
+                        var(--shadow-card);
+        }
         .task-details {
             display: grid;
             grid-template-columns: max-content minmax(0, 1fr);
@@ -1172,6 +1293,16 @@ PROJECT_LAYOUT = """
         .calendar-items li[data-kind="meeting"] {
             border-left-color: #6a3a7a;
             background: #f5edf8;
+        }
+        .calendar-item.is-targeted {
+            outline: 3px solid var(--color-primary);
+            outline-offset: 3px;
+            background: var(--color-accent);
+        }
+        .calendar-item.is-targeted {
+            outline: 3px solid var(--color-primary);
+            outline-offset: 3px;
+            background: var(--color-accent);
         }
         .calendar-more {
             display: inline-flex;
@@ -1307,7 +1438,7 @@ PROJECT_LAYOUT = """
         }
     </style>
 </head>
-<body>
+<body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
     <header class="project-header">
         <div>
             <h1>{{ project_name }}</h1>
@@ -1352,6 +1483,17 @@ PROJECT_LAYOUT = """
     {% if active_page == 'tasks' %}
     <script>
     (() => {
+        const targetedTaskId = new URLSearchParams(window.location.search).get("task_id");
+        if (targetedTaskId) {
+            const target = document.getElementById(`task-${targetedTaskId}`);
+            if (target) {
+                target.scrollIntoView({ behavior: "smooth", block: "center" });
+                target.focus({ preventScroll: true });
+                target.classList.add("is-targeted");
+                window.setTimeout(() => target.classList.remove("is-targeted"), 3000);
+            }
+        }
+
         const taskList = document.getElementById("task-list");
         const taskCompletedCount = document.getElementById("task-completed-count");
         const filter = document.getElementById("task-member-filter");
@@ -1639,32 +1781,332 @@ AUTH_PAGE = """
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{ title }}｜小組接力</title>
+    <style>
+        * { box-sizing: border-box; }
+        :root {
+            --color-bg: {{ theme.bg }};
+            --color-surface: {{ theme.surface }};
+            --color-text: {{ theme.text }};
+            --color-muted: {{ theme.muted }};
+            --color-border: {{ theme.border }};
+            --color-primary: {{ theme.primary }};
+            --color-primary-hover: {{ theme.primary_hover }};
+            --color-accent: {{ theme.accent }};
+            --color-focus: {{ theme.focus }};
+            --radius-sm: 8px;
+            --radius-md: 12px;
+            --shadow-card: 0 2px 10px rgb(24 35 27 / 10%);
+        }
+        body {
+            min-height: 100vh;
+            margin: 0;
+            padding: clamp(16px, 4vw, 48px);
+            color: var(--color-text);
+            background: var(--color-bg);
+            font-size: clamp(16px, 1.1vw, 18px);
+            line-height: 1.5;
+        }
+        h1 { font-size: clamp(1.75rem, 4vw, 2.35rem); }
+        h2 { font-size: clamp(1.35rem, 3vw, 1.75rem); }
+        h1, h2, p, label, a { overflow-wrap: anywhere; }
+        a { color: var(--color-primary); }
+        .auth-shell {
+            width: min(100%, 960px);
+            margin: 0 auto;
+        }
+        .auth-header { margin-bottom: 24px; }
+        .auth-header h1, .auth-header p { margin: 0; }
+        .auth-layout {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(240px, 320px);
+            gap: 20px;
+            align-items: start;
+        }
+        .auth-card, .preview-card {
+            padding: clamp(18px, 3vw, 28px);
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-md);
+            background: var(--color-surface);
+            box-shadow: var(--shadow-card);
+        }
+        .auth-card h2 { margin-top: 0; }
+        .field { display: grid; gap: 6px; margin-top: 16px; }
+        input {
+            width: 100%;
+            min-height: 44px;
+            padding: 9px 11px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            color: var(--color-text);
+            background: var(--color-bg);
+            font: inherit;
+        }
+        input[aria-invalid="true"] { border-color: #bd2432; }
+        input:focus-visible, button:focus-visible, label:focus-within {
+            outline: 3px solid var(--color-focus);
+            outline-offset: 2px;
+        }
+        .password-row {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            gap: 8px;
+        }
+        .password-toggle, button {
+            min-height: 44px;
+            padding: 8px 14px;
+            border: 1px solid var(--color-primary);
+            border-radius: var(--radius-sm);
+            color: {{ theme.button_text }};
+            background: var(--color-primary);
+            font: inherit;
+            cursor: pointer;
+        }
+        .password-toggle:hover, button:hover {
+            background: var(--color-primary-hover);
+        }
+        .field-error {
+            margin: 0;
+            color: #bd2432;
+            font-size: 0.92rem;
+        }
+        .field-hint { margin: 0; color: var(--color-muted); font-size: 0.92rem; }
+        .theme-options {
+            display: grid;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 8px;
+            margin-top: 8px;
+        }
+        .theme-option {
+            display: grid;
+            justify-items: center;
+            gap: 5px;
+            padding: 8px 4px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            cursor: pointer;
+        }
+        .theme-option:has(input:checked) {
+            border: 2px solid var(--color-primary);
+            background: var(--color-accent);
+            box-shadow: 0 0 0 2px var(--color-surface);
+        }
+        .theme-option input {
+            width: 20px;
+            min-height: 20px;
+            accent-color: var(--color-primary);
+        }
+        .theme-swatch {
+            width: 28px;
+            height: 28px;
+            border: 2px solid var(--swatch-border);
+            border-radius: 50%;
+            background: var(--swatch);
+        }
+        .theme-check {
+            display: none;
+            padding: 0 6px;
+            border-radius: 999px;
+            color: var(--color-button-text);
+            background: var(--color-primary);
+            font-weight: 700;
+        }
+        .theme-option:has(input:checked) .theme-check { display: inline; }
+        .submit-button { width: 100%; margin-top: 20px; }
+        .auth-switch { margin-bottom: 0; text-align: center; }
+        .preview-card h2 { margin-top: 0; }
+        .preview-chip {
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 999px;
+            color: {{ theme.button_text }};
+            background: var(--color-primary);
+            font-size: 0.85rem;
+            font-weight: 700;
+        }
+        .preview-task {
+            margin-top: 16px;
+            padding: 14px;
+            border: 1px solid var(--color-border);
+            border-left: 4px solid var(--color-primary);
+            border-radius: var(--radius-sm);
+            background: var(--color-bg);
+        }
+        .preview-task strong { display: block; }
+        .preview-task span { color: var(--color-muted); font-size: 0.92rem; }
+        .preview-task-short { display: none; }
+        @media (max-width: 1024px) {
+            body { padding: 12px; }
+            .auth-layout { grid-template-columns: minmax(0, 1fr); }
+            .theme-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+            .preview-card {
+                padding: 16px;
+            }
+            .preview-card .preview-chip,
+            .preview-card h2,
+            .preview-card .preview-intro,
+            .preview-task { display: none; }
+            .preview-task-short {
+                display: block;
+                margin: 0;
+                padding: 14px;
+                border: 1px solid var(--color-border);
+                border-left: 4px solid var(--color-primary);
+                border-radius: var(--radius-sm);
+                background: var(--color-bg);
+                font-weight: 700;
+            }
+            .preview-task-short span {
+                display: block;
+                margin-top: 3px;
+                color: var(--color-muted);
+                font-size: 0.92rem;
+                font-weight: 400;
+            }
+        }
+    </style>
+</head>
+<body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
+    <main class="auth-shell">
+        <header class="auth-header">
+            <h1>小組接力</h1>
+            <p>把小組分工、交件和約時間放在同一個地方。</p>
+        </header>
+        <div class="auth-layout">
+            <section class="auth-card">
+                <h2>{{ title }}</h2>
+                {% if form_error %}<p role="alert">{{ form_error }}</p>{% endif %}
+                <form method="post">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <div class="field">
+                        <label for="username">帳號</label>
+                        <input id="username" name="username" minlength="3" maxlength="32"
+                               autocomplete="username" value="{{ username_value }}"
+                               aria-describedby="username-error"
+                               {% if field_errors.username %}aria-invalid="true"{% endif %}
+                               required>
+                        {% if field_errors.username %}
+                            <p id="username-error" class="field-error">{{ field_errors.username }}</p>
+                        {% endif %}
+                    </div>
+                    <div class="field">
+                        <label for="password">密碼</label>
+                        <div class="password-row">
+                            <input id="password" type="password" name="password"
+                                   minlength="12" maxlength="128"
+                                   autocomplete="{{ 'new-password' if mode == 'register' else 'current-password' }}"
+                                   aria-describedby="password-error password-hint"
+                                   {% if field_errors.password %}aria-invalid="true"{% endif %}
+                                   required>
+                            <button class="password-toggle" type="button"
+                                    aria-controls="password" aria-pressed="false">顯示</button>
+                        </div>
+                        {% if field_errors.password %}
+                            <p id="password-error" class="field-error">{{ field_errors.password }}</p>
+                        {% endif %}
+                        {% if mode == 'register' %}
+                            <p id="password-hint" class="field-hint">密碼至少 12 個字元。</p>
+                        {% endif %}
+                    </div>
+                    {% if mode == 'register' %}
+                        <fieldset class="field">
+                            <legend>帳號主題色</legend>
+                            <div class="theme-options">
+                                {% for option in theme_options %}
+                                    <label class="theme-option">
+                                        <input type="radio" name="theme" value="{{ option.name }}"
+                                               {% if selected_theme == option.name %}checked{% endif %}>
+                                        <span class="theme-swatch"
+                                              style="--swatch: {{ option.color }}; --swatch-border: {{ option.swatch_border }}"></span>
+                                        <span class="theme-check" aria-hidden="true">✓</span>
+                                        <span>{{ option.label }}</span>
+                                    </label>
+                                {% endfor %}
+                            </div>
+                            <p class="field-hint">預設藍色，也可以略過不選。</p>
+                        </fieldset>
+                    {% endif %}
+                    <button class="submit-button" type="submit">{{ title }}</button>
+                </form>
+                {% if mode == 'register' %}
+                    <p class="auth-switch">已有帳號？<a href="{{ url_for('login') }}">登入</a></p>
+                {% else %}
+                    <p class="auth-switch">還沒有帳號？<a href="{{ url_for('register') }}">註冊</a></p>
+                {% endif %}
+            </section>
+            <aside class="preview-card" aria-label="任務預覽">
+                <span class="preview-chip">本週進度</span>
+                <h2>團隊任務一目了然</h2>
+                <p class="preview-intro">登入後可查看跨專案任務、待確認事項與三日內行程。</p>
+                <div class="preview-task">
+                    <strong>完成簡報初稿</strong>
+                    <span>示範專案｜明天截止</span>
+                </div>
+                <p class="preview-task-short">
+                    完成簡報初稿
+                    <span>明天截止</span>
+                </p>
+            </aside>
+        </div>
+    </main>
+    <script>
+    (() => {
+        const password = document.getElementById("password");
+        const toggle = document.querySelector(".password-toggle");
+        toggle.addEventListener("click", () => {
+            const show = password.type === "password";
+            password.type = show ? "text" : "password";
+            toggle.textContent = show ? "隱藏" : "顯示";
+            toggle.setAttribute("aria-pressed", String(show));
+        });
+
+        const themeColors = {{ theme_colors|tojson }};
+        const root = document.documentElement;
+        const body = document.body;
+        document.querySelectorAll('input[name="theme"]').forEach(input => {
+            input.addEventListener("change", () => {
+                const theme = themeColors[input.value];
+                root.style.setProperty("--color-primary", theme.primary);
+                root.style.setProperty("--color-primary-hover", theme.primary_hover);
+                root.style.setProperty("--color-accent", theme.accent);
+                root.style.setProperty("--color-bg", theme.bg);
+                root.style.setProperty("--color-surface", theme.surface);
+                root.style.setProperty("--color-text", theme.text);
+                root.style.setProperty("--color-muted", theme.muted);
+                root.style.setProperty("--color-border", theme.border);
+                root.style.setProperty("--color-focus", theme.focus);
+                root.style.setProperty("--color-button-text", theme.button_text);
+                body.style.setProperty("--color-primary", theme.primary);
+                body.style.setProperty("--color-primary-hover", theme.primary_hover);
+                body.style.setProperty("--color-accent", theme.accent);
+                body.style.setProperty("--color-bg", theme.bg);
+                body.style.setProperty("--color-surface", theme.surface);
+                body.style.setProperty("--color-text", theme.text);
+                body.style.setProperty("--color-muted", theme.muted);
+                body.style.setProperty("--color-border", theme.border);
+                body.style.setProperty("--color-focus", theme.focus);
+                body.style.setProperty("--color-button-text", theme.button_text);
+            });
+        });
+    })();
+    </script>
+</body>
+</html>
+"""
+
+TARGET_NOT_FOUND_PAGE = """
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>找不到項目｜小組接力</title>
 </head>
 <body>
-    <h1>小組接力</h1>
-    <h2>{{ title }}</h2>
-    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
-    <form method="post">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <p><label>帳號
-            <input name="username" minlength="3" maxlength="32"
-                   autocomplete="username" required>
-        </label></p>
-        <p><label>密碼
-            <input type="password" name="password" minlength="12" maxlength="128"
-                   autocomplete="{{ 'new-password' if mode == 'register' else 'current-password' }}"
-                   required>
-        </label></p>
-        {% if mode == 'register' %}
-            <p>密碼至少 12 個字元。</p>
-        {% endif %}
-        <button type="submit">{{ title }}</button>
-    </form>
-    {% if mode == 'register' %}
-        <p>已有帳號？<a href="{{ url_for('login') }}">登入</a></p>
-    {% else %}
-        <p>還沒有帳號？<a href="{{ url_for('register') }}">註冊</a></p>
-    {% endif %}
+    <main>
+        <h1>找不到指定項目</h1>
+        <p>{{ description or '項目可能已被移除，或你已失去存取權。' }}</p>
+        <p><a href="{{ url_for('personal_dashboard') }}">回到個人總覽</a></p>
+    </main>
 </body>
 </html>
 """
@@ -1715,7 +2157,7 @@ PROJECTS_PAGE = """
             padding: 8px 14px;
             border: 1px solid var(--color-primary);
             border-radius: var(--radius-sm);
-            color: #ffffff;
+            color: var(--color-button-text);
             background: var(--color-primary);
             font: inherit;
             text-decoration: none;
@@ -1790,7 +2232,7 @@ PROJECTS_PAGE = """
         }
     </style>
 </head>
-<body>
+<body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
     <header class="page-header">
         <div>
             <h1>完整專案列表</h1>
@@ -1799,6 +2241,7 @@ PROJECTS_PAGE = """
         <div class="page-actions">
             <a class="button-link" href="{{ url_for('personal_dashboard') }}">回到個人總覽</a>
             <a class="button-link" href="{{ url_for('create_project') }}">＋ 新增專案</a>
+            <a class="button-link" href="{{ url_for('account_settings') }}">帳號設定</a>
             <form method="post" action="{{ url_for('logout') }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button type="submit">登出</button>
@@ -1822,6 +2265,190 @@ PROJECTS_PAGE = """
             <a class="button-link" href="{{ url_for('create_project') }}">建立專案</a>
         </section>
     {% endif %}
+</body>
+</html>
+"""
+
+ACCOUNT_PAGE = """
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>帳號設定｜小組接力</title>
+    <style>
+        * { box-sizing: border-box; }
+        :root {
+            --color-bg: #f7f8f5;
+            --color-surface: #ffffff;
+            --color-text: #18231b;
+            --color-muted: #526157;
+            --color-border: #aeb8b1;
+            --color-primary: #23643b;
+            --color-primary-hover: #174927;
+            --color-focus: #0b65c2;
+            --radius-sm: 8px;
+            --radius-md: 12px;
+            --shadow-card: 0 2px 10px rgb(24 35 27 / 8%);
+        }
+        body {
+            max-width: 900px;
+            margin: 0 auto;
+            padding: clamp(12px, 2vw, 24px);
+            color: var(--color-text);
+            background: var(--color-bg);
+            font-size: clamp(16px, 1.1vw, 18px);
+            line-height: 1.5;
+        }
+        h1, h2 { overflow-wrap: anywhere; }
+        h1 { font-size: clamp(1.75rem, 4vw, 2.35rem); }
+        h2 { font-size: clamp(1.35rem, 3vw, 1.75rem); }
+        a { color: var(--color-primary); }
+        button, .button-link {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 44px;
+            padding: 8px 14px;
+            border: 1px solid var(--color-primary);
+            border-radius: var(--radius-sm);
+            color: var(--color-button-text);
+            background: var(--color-primary);
+            font: inherit;
+            text-decoration: none;
+            cursor: pointer;
+        }
+        button:hover, .button-link:hover { background: var(--color-primary-hover); }
+        button:focus-visible, a:focus-visible, label:focus-within {
+            outline: 3px solid var(--color-focus);
+            outline-offset: 2px;
+        }
+        .account-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 24px;
+        }
+        .account-header h1, .account-header p { margin: 0; }
+        .account-card {
+            padding: clamp(18px, 3vw, 28px);
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-md);
+            background: var(--color-surface);
+            box-shadow: var(--shadow-card);
+        }
+        .theme-options {
+            display: grid;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 10px;
+            margin-top: 12px;
+        }
+        .theme-option {
+            display: grid;
+            justify-items: center;
+            gap: 6px;
+            padding: 12px 6px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-sm);
+            cursor: pointer;
+        }
+        .theme-option:has(input:checked) {
+            border: 2px solid var(--color-primary);
+            background: var(--color-accent);
+            box-shadow: 0 0 0 2px var(--color-surface);
+        }
+        .theme-option input {
+            width: 20px;
+            min-height: 20px;
+            accent-color: var(--color-primary);
+        }
+        .theme-swatch {
+            width: 34px;
+            height: 34px;
+            border: 2px solid var(--swatch-border);
+            border-radius: 50%;
+            background: var(--swatch);
+        }
+        .theme-check {
+            display: none;
+            padding: 0 6px;
+            border-radius: 999px;
+            color: var(--color-button-text);
+            background: var(--color-primary);
+            font-weight: 700;
+        }
+        .theme-option:has(input:checked) .theme-check { display: inline; }
+        .account-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 20px;
+        }
+        .account-actions button { flex: 1 1 160px; }
+        .status { color: var(--color-primary); font-weight: 700; }
+        @media (max-width: 699px) {
+            .account-header { align-items: stretch; flex-direction: column; }
+            .theme-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        }
+    </style>
+</head>
+<body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
+    <header class="account-header">
+        <div>
+            <h1>帳號設定</h1>
+            <p>{{ username }}</p>
+        </div>
+        <a class="button-link" href="{{ url_for('personal_dashboard') }}">回到個人總覽</a>
+    </header>
+    <main class="account-card">
+        {% if saved %}<p class="status" role="status">主題設定已儲存。</p>{% endif %}
+        <h2>選擇帳號主題色</h2>
+        <form method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <fieldset>
+                <legend>主題色</legend>
+                <div class="theme-options">
+                    {% for option in theme_options %}
+                        <label class="theme-option">
+                            <input type="radio" name="theme" value="{{ option.name }}"
+                                   {% if selected_theme == option.name %}checked{% endif %}>
+                            <span class="theme-swatch"
+                                  style="--swatch: {{ option.color }}; --swatch-border: {{ option.swatch_border }}"></span>
+                            <span class="theme-check" aria-hidden="true">✓</span>
+                            <span>{{ option.label }}</span>
+                        </label>
+                    {% endfor %}
+                </div>
+            </fieldset>
+            {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+            <div class="account-actions">
+                <button type="submit">儲存主題</button>
+                <a class="button-link" href="{{ url_for('my_projects') }}">查看完整專案列表</a>
+            </div>
+        </form>
+    </main>
+    <script>
+    (() => {
+        const themeColors = {{ theme_colors|tojson }};
+        document.querySelectorAll('input[name="theme"]').forEach(input => {
+            input.addEventListener("change", () => {
+                const theme = themeColors[input.value];
+                const root = document.documentElement;
+                root.style.setProperty("--color-bg", theme.bg);
+                root.style.setProperty("--color-surface", theme.surface);
+                root.style.setProperty("--color-text", theme.text);
+                root.style.setProperty("--color-muted", theme.muted);
+                root.style.setProperty("--color-border", theme.border);
+                root.style.setProperty("--color-primary", theme.primary);
+                root.style.setProperty("--color-primary-hover", theme.primary_hover);
+                root.style.setProperty("--color-accent", theme.accent);
+                root.style.setProperty("--color-focus", theme.focus);
+                root.style.setProperty("--color-button-text", theme.button_text);
+            });
+        });
+    })();
+    </script>
 </body>
 </html>
 """
@@ -1871,7 +2498,7 @@ DASHBOARD_PAGE = """
             padding: 8px 14px;
             border: 1px solid var(--color-primary);
             border-radius: var(--radius-sm);
-            color: #ffffff;
+            color: var(--color-button-text);
             background: var(--color-primary);
             font: inherit;
             text-decoration: none;
@@ -1890,6 +2517,93 @@ DASHBOARD_PAGE = """
             margin-bottom: 24px;
         }
         .dashboard-header h1, .dashboard-header p { margin: 0; }
+        .dashboard-user {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .theme-picker {
+            position: relative;
+        }
+        .theme-picker-button {
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            min-height: 44px;
+            padding: 7px 11px;
+            border: 1px solid var(--color-border);
+            color: var(--color-text);
+            background: var(--color-surface);
+        }
+        .theme-picker-button:hover {
+            color: var(--color-text);
+            background: var(--color-accent);
+        }
+        .theme-dot {
+            width: 18px;
+            height: 18px;
+            border: 2px solid var(--theme-dot-border);
+            border-radius: 50%;
+            background: var(--theme-dot);
+        }
+        .theme-picker-panel {
+            position: absolute;
+            z-index: 20;
+            top: calc(100% + 8px);
+            left: 0;
+            display: none;
+            width: min(340px, calc(100vw - 24px));
+            padding: 12px;
+            border: 1px solid var(--color-border);
+            border-radius: var(--radius-md);
+            background: var(--color-surface);
+            box-shadow: var(--shadow-card);
+        }
+        .theme-picker-panel.is-open { display: block; }
+        .theme-picker-panel h2 {
+            margin: 0 0 10px;
+            font-size: 1rem;
+        }
+        .theme-picker-options {
+            display: grid;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 8px;
+        }
+        .theme-picker-option {
+            display: grid;
+            justify-items: center;
+            gap: 5px;
+            min-width: 0;
+            padding: 8px 4px;
+            border: 2px solid transparent;
+            color: var(--color-text);
+            background: var(--color-bg);
+        }
+        .theme-picker-option:hover {
+            color: var(--color-text);
+            background: var(--color-accent);
+        }
+        .theme-picker-option.is-selected {
+            border-color: var(--color-primary);
+            background: var(--color-accent);
+        }
+        .theme-picker-option .theme-dot {
+            width: 28px;
+            height: 28px;
+        }
+        .theme-picker-option .theme-check {
+            display: none;
+            font-size: 0.82rem;
+            font-weight: 700;
+        }
+        .theme-picker-option.is-selected .theme-check { display: inline; }
+        .theme-picker-status {
+            min-height: 1.5em;
+            margin: 8px 0 0;
+            color: var(--color-muted);
+            font-size: 0.88rem;
+        }
         .dashboard-actions {
             display: flex;
             flex-wrap: wrap;
@@ -1905,7 +2619,7 @@ DASHBOARD_PAGE = """
         .dashboard-card {
             min-width: 0;
             padding: clamp(16px, 2vw, 24px);
-            border: 1px solid #d8ded9;
+            border: 1px solid var(--color-border);
             border-radius: var(--radius-md);
             background: var(--color-surface);
             box-shadow: var(--shadow-card);
@@ -1920,7 +2634,7 @@ DASHBOARD_PAGE = """
         }
         .dashboard-card li {
             padding: 10px 0;
-            border-bottom: 1px solid #e2e7e3;
+            border-bottom: 1px solid var(--color-border);
         }
         .dashboard-card li:last-child { border-bottom: 0; }
         .dashboard-card a {
@@ -1962,7 +2676,7 @@ DASHBOARD_PAGE = """
             padding: 16px;
             border: 1px dashed var(--color-border);
             border-radius: var(--radius-sm);
-            background: #f9fbf9;
+            background: var(--color-surface);
         }
         @media (max-width: 699px) {
             .dashboard-header {
@@ -1976,6 +2690,17 @@ DASHBOARD_PAGE = """
                 text-align: center;
             }
             .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
+            .theme-picker-panel {
+                position: fixed;
+                top: auto;
+                right: 0;
+                bottom: 0;
+                left: 0;
+                width: 100%;
+                padding: 18px 16px calc(18px + env(safe-area-inset-bottom));
+                border-radius: var(--radius-md) var(--radius-md) 0 0;
+            }
+            .theme-picker-options { grid-template-columns: repeat(5, minmax(0, 1fr)); }
         }
         @media (min-width: 700px) and (max-width: 1024px) {
             .dashboard-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1988,14 +2713,45 @@ DASHBOARD_PAGE = """
         }
     </style>
 </head>
-<body>
+<body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
     <header class="dashboard-header">
         <div>
             <h1>個人總覽</h1>
-            <p>{{ username }}</p>
+            <div class="dashboard-user">
+                <p>{{ username }}</p>
+                <div class="theme-picker">
+                    <button class="theme-picker-button" type="button"
+                            aria-haspopup="dialog" aria-expanded="false"
+                            aria-controls="dashboard-theme-panel"
+                            data-theme="{{ theme.theme_name }}">
+                        <span class="theme-dot"
+                              style="--theme-dot: {{ theme.primary }}; --theme-dot-border: {{ theme.swatch_border }}"></span>
+                        <span>主題色：{{ theme.theme_label }}</span>
+                    </button>
+                    <div class="theme-picker-panel" id="dashboard-theme-panel"
+                         role="dialog" aria-modal="false"
+                         aria-label="選擇主題色">
+                        <h2>選擇主題色</h2>
+                        <div class="theme-picker-options">
+                            {% for option in theme_options %}
+                                <button class="theme-picker-option{% if option.name == theme.theme_name %} is-selected{% endif %}"
+                                        type="button" data-theme="{{ option.name }}"
+                                        aria-pressed="{{ 'true' if option.name == theme.theme_name else 'false' }}">
+                                    <span class="theme-dot"
+                                          style="--theme-dot: {{ option.color }}; --theme-dot-border: {{ option.swatch_border }}"></span>
+                                    <span class="theme-check" aria-hidden="true">✓</span>
+                                    <span>{{ option.label }}</span>
+                                </button>
+                            {% endfor %}
+                        </div>
+                        <p class="theme-picker-status" role="status" aria-live="polite"></p>
+                    </div>
+                </div>
+            </div>
         </div>
         <div class="dashboard-actions">
             <a class="button-link" href="{{ url_for('create_project') }}">＋ 新增專案</a>
+            <a class="button-link" href="{{ url_for('account_settings') }}">帳號設定</a>
             <form method="post" action="{{ url_for('logout') }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button type="submit">登出</button>
@@ -2047,7 +2803,9 @@ DASHBOARD_PAGE = """
                         <ul>
                             {% for task in owned_tasks %}
                                 <li data-task-id="{{ task.id }}">
-                                    <a href="{{ url_for('project_tasks_page', project_id=task.project_id) }}">
+                                    <a href="{{ url_for('project_tasks_page',
+                                                        project_id=task.project_id,
+                                                        task_id=task.id) }}">
                                         {{ task.title }}
                                     </a>
                                     <span class="dashboard-meta">
@@ -2066,7 +2824,9 @@ DASHBOARD_PAGE = """
                         <ul>
                             {% for task in review_tasks %}
                                 <li data-task-id="{{ task.id }}">
-                                    <a href="{{ url_for('project_tasks_page', project_id=task.project_id) }}">
+                                    <a href="{{ url_for('project_tasks_page',
+                                                        project_id=task.project_id,
+                                                        task_id=task.id) }}">
                                         {{ task.title }}
                                     </a>
                                     <span class="dashboard-meta">
@@ -2088,11 +2848,21 @@ DASHBOARD_PAGE = """
                         {% for item in upcoming_items %}
                             <li data-schedule-kind="{{ item.kind }}" data-item-id="{{ item.id }}">
                                 {% if item.kind == 'task' %}
-                                    <a href="{{ url_for('project_tasks_page', project_id=item.project_id) }}">
+                                    <a href="{{ url_for('project_calendar',
+                                                        project_id=item.project_id,
+                                                        month=item.month_value,
+                                                        day=item.day_value,
+                                                        item_kind=item.kind,
+                                                        item_id=item.id) }}">
                                         {{ item.title }}
                                     </a>
                                 {% else %}
-                                    <a href="{{ url_for('project_meetings_page', project_id=item.project_id) }}">
+                                    <a href="{{ url_for('project_calendar',
+                                                        project_id=item.project_id,
+                                                        month=item.month_value,
+                                                        day=item.day_value,
+                                                        item_kind=item.kind,
+                                                        item_id=item.id) }}">
                                         {{ item.title }}
                                     </a>
                                 {% endif %}
@@ -2108,6 +2878,105 @@ DASHBOARD_PAGE = """
             </section>
         </main>
     {% endif %}
+    <script>
+    (() => {
+        const picker = document.querySelector(".theme-picker");
+        const trigger = picker.querySelector(".theme-picker-button");
+        const panel = picker.querySelector(".theme-picker-panel");
+        const status = picker.querySelector(".theme-picker-status");
+        const themeColors = {{ theme_colors|tojson }};
+        const csrfToken = document.querySelector(
+            'input[name="csrf_token"]'
+        ).value;
+
+        const setPanelOpen = (open) => {
+            panel.classList.toggle("is-open", open);
+            trigger.setAttribute("aria-expanded", String(open));
+            panel.setAttribute("aria-modal", String(open && window.matchMedia("(max-width: 699px)").matches));
+        };
+
+        const applyTheme = (themeName) => {
+            const theme = themeColors[themeName];
+            const root = document.documentElement;
+            const body = document.body;
+            const properties = {
+                "--color-bg": theme.bg,
+                "--color-surface": theme.surface,
+                "--color-text": theme.text,
+                "--color-muted": theme.muted,
+                "--color-border": theme.border,
+                "--color-primary": theme.primary,
+                "--color-primary-hover": theme.primary_hover,
+                "--color-accent": theme.accent,
+                "--color-focus": theme.focus,
+                "--color-button-text": theme.button_text,
+            };
+            Object.entries(properties).forEach(([name, value]) => {
+                root.style.setProperty(name, value);
+                body.style.setProperty(name, value);
+            });
+            trigger.querySelector(".theme-dot").style.setProperty(
+                "--theme-dot",
+                theme.primary,
+            );
+            trigger.querySelector(".theme-dot").style.setProperty(
+                "--theme-dot-border",
+                theme.swatch_border,
+            );
+            trigger.querySelector("span:last-child").textContent =
+                `主題色：${theme.theme_label}`;
+            panel.querySelectorAll("[data-theme]").forEach(option => {
+                const selected = option.dataset.theme === themeName;
+                option.classList.toggle("is-selected", selected);
+                option.setAttribute("aria-pressed", String(selected));
+            });
+        };
+
+        trigger.addEventListener("click", () => {
+            setPanelOpen(!panel.classList.contains("is-open"));
+        });
+        document.addEventListener("click", event => {
+            if (!picker.contains(event.target)) setPanelOpen(false);
+        });
+        document.addEventListener("keydown", event => {
+            if (event.key === "Escape") {
+                setPanelOpen(false);
+                trigger.focus();
+            }
+        });
+        panel.querySelectorAll("[data-theme]").forEach(option => {
+            option.addEventListener("click", async () => {
+                const previousTheme = trigger.dataset.theme;
+                const nextTheme = option.dataset.theme;
+                applyTheme(nextTheme);
+                status.textContent = "儲存中…";
+                try {
+                    const response = await fetch(
+                        "{{ url_for('update_theme') }}",
+                        {
+                            method: "POST",
+                            headers: {
+                                "Content-Type": "application/x-www-form-urlencoded",
+                                "X-CSRFToken": csrfToken,
+                            },
+                            body: new URLSearchParams({
+                                csrf_token: csrfToken,
+                                theme: nextTheme,
+                            }),
+                        },
+                    );
+                    if (!response.ok) throw new Error("theme save failed");
+                    trigger.dataset.theme = nextTheme;
+                    status.textContent = "主題已儲存";
+                } catch (error) {
+                    applyTheme(previousTheme);
+                    trigger.dataset.theme = previousTheme;
+                    status.textContent = "主題儲存失敗，請稍後再試";
+                }
+            });
+        });
+    })();
+    </script>
 </body>
 </html>
 """
@@ -2143,25 +3012,25 @@ CALENDAR_PAGE = """
     <style>
         * { box-sizing: border-box; }
         :root {
-            --bg: #f7f8f5;
-            --surface: #fff;
-            --text: #18231b;
-            --border: #aeb8b1;
-            --primary: #23643b;
-            --focus: #0b65c2;
+            --color-bg: #f7f8f5;
+            --color-surface: #fff;
+            --color-text: #18231b;
+            --color-border: #aeb8b1;
+            --color-primary: #23643b;
+            --color-focus: #0b65c2;
             --radius: 12px;
         }
         body {
             max-width: 1280px;
             margin: 0 auto;
             padding: clamp(12px, 2vw, 24px);
-            color: var(--text);
-            background: var(--bg);
+            color: var(--color-text);
+            background: var(--color-bg);
             font-size: clamp(16px, 1.1vw, 18px);
             line-height: 1.5;
         }
         h1, h2, h3, p, dd, li, a, label { overflow-wrap: anywhere; }
-        a { color: var(--primary); }
+        a { color: var(--color-primary); }
         button, input, select, textarea {
             max-width: 100%;
             font: inherit;
@@ -2170,17 +3039,17 @@ CALENDAR_PAGE = """
             width: 100%;
             min-height: 44px;
             padding: 8px 10px;
-            border: 1px solid var(--border);
+            border: 1px solid var(--color-border);
             border-radius: 8px;
-            background: var(--surface);
+            background: var(--color-surface);
         }
         button, .button-link {
             min-height: 44px;
             padding: 8px 14px;
-            border: 1px solid var(--primary);
+            border: 1px solid var(--color-primary);
             border-radius: 8px;
-            color: #fff;
-            background: var(--primary);
+            color: var(--color-button-text);
+            background: var(--color-primary);
             cursor: pointer;
             text-decoration: none;
             touch-action: manipulation;
@@ -2188,7 +3057,7 @@ CALENDAR_PAGE = """
         button:hover, .button-link:hover { background: #174927; }
         button:focus-visible, a:focus-visible, input:focus-visible,
         select:focus-visible, textarea:focus-visible {
-            outline: 3px solid var(--focus);
+            outline: 3px solid var(--color-focus);
             outline-offset: 2px;
         }
         .button-link { display: inline-flex; align-items: center; }
@@ -2197,9 +3066,9 @@ CALENDAR_PAGE = """
             background: #a32d26;
         }
         .button-secondary {
-            border-color: var(--border);
-            color: var(--text);
-            background: var(--surface);
+            border-color: var(--color-border);
+            color: var(--color-text);
+            background: var(--color-surface);
         }
         .toolbar, .month-nav, .calendar-filter {
             display: flex;
@@ -2213,7 +3082,7 @@ CALENDAR_PAGE = """
             align-items: center;
             min-height: 44px;
             padding: 8px 12px;
-            border: 1px solid var(--border);
+            border: 1px solid var(--color-border);
             border-radius: 8px;
             text-decoration: none;
         }
@@ -2230,10 +3099,10 @@ CALENDAR_PAGE = """
             table-layout: fixed;
         }
         th, td {
-            border: 1px solid var(--border);
+            border: 1px solid var(--color-border);
             padding: 8px;
             vertical-align: top;
-            background: var(--surface);
+            background: var(--color-surface);
         }
         th { border: 0; background: transparent; }
         td {
@@ -2261,7 +3130,7 @@ CALENDAR_PAGE = """
         }
         .calendar-items li {
             padding: 5px 7px;
-            border-left: 3px solid var(--primary);
+            border-left: 3px solid var(--color-primary);
             border-radius: 4px;
             background: #eef4ef;
             font-size: 0.86rem;
@@ -2273,6 +3142,11 @@ CALENDAR_PAGE = """
         .calendar-items li[data-kind="task"] {
             border-left-color: #15508c;
             background: #eaf3fb;
+        }
+        .calendar-item.is-targeted {
+            outline: 3px solid var(--color-primary);
+            outline-offset: 3px;
+            background: var(--color-accent);
         }
         .calendar-more, .calendar-mobile-count {
             display: inline-flex;
@@ -2292,9 +3166,9 @@ CALENDAR_PAGE = """
         .day-details, .cancelled-list {
             margin-top: 20px;
             padding: 16px;
-            border: 1px solid var(--border);
+            border: 1px solid var(--color-border);
             border-radius: var(--radius);
-            background: var(--surface);
+            background: var(--color-surface);
         }
         .day-details ul, .cancelled-list ul {
             margin: 0;
@@ -2304,15 +3178,15 @@ CALENDAR_PAGE = """
             width: min(680px, calc(100% - 24px));
             max-height: calc(100vh - 24px);
             padding: 0;
-            border: 1px solid var(--border);
+            border: 1px solid var(--color-border);
             border-radius: var(--radius);
-            background: var(--surface);
+            background: var(--color-surface);
         }
         dialog::backdrop { background: rgb(24 35 27 / 55%); }
         .dialog-content { padding: 20px; }
         .dialog-content fieldset {
             min-width: 0;
-            border: 1px solid var(--border);
+            border: 1px solid var(--color-border);
             border-radius: 8px;
         }
         .dialog-actions {
@@ -2353,7 +3227,7 @@ CALENDAR_PAGE = """
         }
     </style>
 </head>
-<body>
+<body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
     <h1>{{ project_name }}｜行事曆</h1>
     <div class="toolbar">
         <nav class="toolbar" aria-label="專案頁面">
@@ -2371,6 +3245,8 @@ CALENDAR_PAGE = """
            href="{{ url_for('project_page', project_id=project_id) }}">回到專案</a>
         <a class="button-link button-secondary"
            href="{{ url_for('personal_dashboard') }}">個人總覽</a>
+        <a class="button-link button-secondary"
+           href="{{ url_for('account_settings') }}">帳號設定</a>
         <button type="button" id="open-calendar-dialog">＋ 新增</button>
         <form method="post" action="{{ url_for('logout') }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -2506,7 +3382,11 @@ CALENDAR_PAGE = """
             {% if selected_items %}
                 <ul>
                     {% for item in selected_items %}
-                        <li data-kind="{{ item.kind }}">
+                        <li data-kind="{{ item.kind }}" class="calendar-item"
+                            id="calendar-item-{{ item.kind }}-{{ item.id }}"
+                            data-calendar-item-kind="{{ item.kind }}"
+                            data-calendar-item-id="{{ item.id }}"
+                            tabindex="-1">
                             {{ show_item(item) }}
                             <div class="calendar-item-actions">
                                 {% if item.kind == 'schedule' %}
@@ -2662,6 +3542,20 @@ CALENDAR_PAGE = """
         </form>
     </dialog>
 
+    <script>
+    (() => {
+        const params = new URLSearchParams(window.location.search);
+        const kind = params.get("item_kind");
+        const itemId = params.get("item_id");
+        if (!kind || !itemId) return;
+        const target = document.getElementById(`calendar-item-${kind}-${itemId}`);
+        if (!target) return;
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.focus({ preventScroll: true });
+        target.classList.add("is-targeted");
+        window.setTimeout(() => target.classList.remove("is-targeted"), 3000);
+    })();
+    </script>
     <script>
     (() => {
         const dialog = document.getElementById("calendar-item-dialog");
@@ -2927,7 +3821,8 @@ def load_project_context(db, project_id):
         (project_id,),
     ).fetchall()
     user = db.execute(
-        "SELECT username FROM users WHERE id = ?", (session["user_id"],)
+        "SELECT username, theme FROM users WHERE id = ?",
+        (session["user_id"],),
     ).fetchone()
     task_counts, _ = load_project_tasks(db, project_id, None)
 
@@ -2935,6 +3830,7 @@ def load_project_context(db, project_id):
         "project_id": project_id,
         "project_name": project["name"],
         "current_username": user["username"],
+        "theme": theme_context(user["theme"]),
         "current_member_id": membership["member_id"],
         "current_member_name": membership["member_name"],
         "is_project_owner": membership["role"] == "owner",
@@ -2972,33 +3868,42 @@ def register():
     if session.get("user_id") is not None:
         return redirect(url_for("personal_dashboard"))
 
-    error = None
+    field_errors = {}
+    form_error = None
+    username_value = ""
+    selected_theme = DEFAULT_THEME
     if request.method == "POST":
         username = request.form.get("username", "").strip().casefold()
         password = request.form.get("password", "")
+        username_value = username
+        selected_theme = normalize_theme(request.form.get("theme"))
         if not re.fullmatch(r"[a-z0-9_.-]{3,32}", username):
-            error = "帳號請使用 3 到 32 個英文字母、數字、底線、句點或連字號。"
+            field_errors["username"] = (
+                "帳號請使用 3 到 32 個英文字母、數字、底線、句點或連字號。"
+            )
         elif len(password) < 12 or len(password) > 128:
-            error = "密碼長度需為 12 到 128 個字元。"
+            field_errors["password"] = "密碼長度需為 12 到 128 個字元。"
         else:
             try:
                 with closing(connect_db()) as db, db:
                     result = db.execute(
                         """
-                        INSERT INTO users (username, password_hash, created_at)
-                        VALUES (?, ?, ?)
+                        INSERT INTO users
+                            (username, password_hash, created_at, theme)
+                        VALUES (?, ?, ?, ?)
                         RETURNING id
                         """,
                         (
                             username,
                             generate_password_hash(password),
                             datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                            selected_theme,
                         ),
                     )
                     user_id = result.fetchone()[0]
                     result.close()
             except IntegrityError:
-                error = "這個帳號已經被使用。"
+                field_errors["username"] = "這個帳號已經被使用。"
             else:
                 next_url = session.get("_next", "")
                 session.clear()
@@ -3010,8 +3915,14 @@ def register():
         AUTH_PAGE,
         mode="register",
         title="註冊",
-        error=error,
-    ), 400 if error else 200
+        theme=theme_context(selected_theme),
+        theme_options=theme_options(),
+        theme_colors=all_theme_contexts(),
+        username_value=username_value,
+        field_errors=field_errors,
+        form_error=form_error,
+        selected_theme=selected_theme,
+    ), 400 if field_errors or form_error else 200
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -3019,17 +3930,20 @@ def login():
     if session.get("user_id") is not None:
         return redirect(url_for("personal_dashboard"))
 
-    error = None
+    field_errors = {}
+    form_error = None
+    username_value = ""
     if request.method == "POST":
         username = request.form.get("username", "").strip().casefold()
         password = request.form.get("password", "")
-        with closing(connect_db()) as db:
+        username_value = username
+        with closing(connect_db()) as db, db:
             user = db.execute(
-                "SELECT id, password_hash FROM users WHERE username = ?",
+                "SELECT id, password_hash, theme FROM users WHERE username = ?",
                 (username,),
             ).fetchone()
         if user is None or not check_password_hash(user[1], password):
-            error = "帳號或密碼不正確。"
+            field_errors["password"] = "帳號或密碼不正確。"
         else:
             next_url = session.get("_next", "")
             session.clear()
@@ -3041,8 +3955,14 @@ def login():
         AUTH_PAGE,
         mode="login",
         title="登入",
-        error=error,
-    ), 400 if error else 200
+        theme=theme_context(DEFAULT_THEME),
+        theme_options=theme_options(),
+        theme_colors=all_theme_contexts(),
+        username_value=username_value,
+        field_errors=field_errors,
+        form_error=form_error,
+        selected_theme=DEFAULT_THEME,
+    ), 400 if field_errors or form_error else 200
 
 
 @app.post("/logout")
@@ -3185,6 +4105,8 @@ def load_personal_dashboard(db, user_id):
                 f"{format_dashboard_date(task['due_date'])} "
                 f"{task['due_time'] or '整日'}"
             ),
+            "month_value": task["due_date"][:7],
+            "day_value": task["due_date"],
             "sort_key": (task["due_date"], due_time, 0, task["id"]),
         })
 
@@ -3221,6 +4143,8 @@ def load_personal_dashboard(db, user_id):
                 f"{format_dashboard_date(starts_at.date().isoformat())} "
                 f"{starts_at.strftime('%H:%M')}"
             ),
+            "month_value": starts_at.strftime("%Y-%m"),
+            "day_value": starts_at.date().isoformat(),
             "sort_key": (
                 starts_at.date().isoformat(),
                 starts_at.strftime("%H:%M"),
@@ -3249,7 +4173,7 @@ def personal_dashboard():
     user_id = session["user_id"]
     with closing(connect_db()) as db:
         user = db.execute(
-            "SELECT username FROM users WHERE id = ?", (user_id,)
+            "SELECT username, theme FROM users WHERE id = ?", (user_id,)
         ).fetchone()
         if user is None:
             session.clear()
@@ -3259,6 +4183,9 @@ def personal_dashboard():
     return render_template_string(
         DASHBOARD_PAGE,
         username=user["username"],
+        theme=theme_context(user["theme"]),
+        theme_options=theme_options(),
+        theme_colors=all_theme_contexts(),
         **dashboard,
     )
 
@@ -3281,7 +4208,7 @@ def my_projects():
             (user_id,),
         ).fetchall()
         user = db.execute(
-            "SELECT username FROM users WHERE id = ?", (user_id,)
+            "SELECT username, theme FROM users WHERE id = ?", (user_id,)
         ).fetchone()
 
     if user is None:
@@ -3290,8 +4217,68 @@ def my_projects():
     return render_template_string(
         PROJECTS_PAGE,
         username=user[0],
+        theme=theme_context(user["theme"]),
         projects=projects,
     )
+
+
+@app.route("/account", methods=["GET", "POST"])
+@login_required
+def account_settings():
+    user_id = session["user_id"]
+    error = None
+    saved = False
+    with closing(connect_db()) as db, db:
+        user = db.execute(
+            "SELECT username, theme FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if user is None:
+            session.clear()
+            return redirect(url_for("login"))
+        selected_theme = normalize_theme(user["theme"])
+
+        if request.method == "POST":
+            requested_theme = request.form.get("theme")
+            try:
+                save_user_theme(db, user_id, requested_theme)
+            except ValueError:
+                error = "請選擇有效的主題色。"
+            except LookupError:
+                session.clear()
+                return redirect(url_for("login"))
+            else:
+                selected_theme = requested_theme
+                saved = True
+
+    return render_template_string(
+        ACCOUNT_PAGE,
+        username=user["username"],
+        theme=theme_context(selected_theme),
+        theme_options=theme_options(),
+        theme_colors=all_theme_contexts(),
+        selected_theme=selected_theme,
+        error=error,
+        saved=saved,
+    ), 400 if error else 200
+
+
+@app.post("/account/theme")
+@login_required
+def update_theme():
+    requested_theme = request.form.get("theme")
+    if requested_theme not in THEMES:
+        abort(400, description="請選擇有效的主題色。")
+
+    with closing(connect_db()) as db, db:
+        try:
+            save_user_theme(db, session["user_id"], requested_theme)
+        except ValueError:
+            abort(400, description="請選擇有效的主題色。")
+        except LookupError:
+            session.clear()
+            abort(401)
+
+    return jsonify(theme=requested_theme)
 
 
 @app.route("/projects/new", methods=["GET", "POST"])
@@ -3354,6 +4341,7 @@ def create_project():
         PAGE,
         project_name=None,
         current_username=get_current_username(),
+        theme=theme_context(get_current_theme()),
         error=error,
     ), 400 if error else 200
 
@@ -3367,6 +4355,14 @@ def get_current_username():
             "SELECT username FROM users WHERE id = ?", (user_id,)
         ).fetchone()
     return user[0] if user else None
+
+
+def get_current_theme():
+    user_id = session.get("user_id")
+    if user_id is None:
+        return DEFAULT_THEME
+    with closing(connect_db()) as db:
+        return get_user_theme(db, user_id)
 
 
 @app.post("/projects/<int:project_id>/invitations")
@@ -3536,6 +4532,12 @@ def project_page(project_id):
 @login_required
 def project_tasks_page(project_id):
     task_error = None
+    target_task_id = request.args.get("task_id", "").strip()
+    if target_task_id:
+        try:
+            target_task_id = int(target_task_id)
+        except ValueError:
+            abort(404, description="指定任務不存在或已無法存取。")
     with closing(connect_db()) as db, db:
         context = load_project_context(db, project_id)
         if request.method == "POST":
@@ -3569,6 +4571,10 @@ def project_tasks_page(project_id):
         task_counts, tasks = load_project_tasks(
             db, project_id, selected_member_id
         )
+        if target_task_id and not any(
+            task["id"] == target_task_id for task in tasks
+        ):
+            abort(404, description="指定任務不存在、已被移除或已無法存取。")
 
     remember_project(project_id)
     return render_project_page(
@@ -3994,6 +5000,17 @@ def project_calendar(project_id):
         request.args.get("month", "").strip()
     )
     selected_day = None
+    target_item_kind = request.args.get("item_kind", "").strip()
+    target_item_id = request.args.get("item_id", "").strip()
+    if target_item_kind and target_item_kind not in ("task", "meeting"):
+        abort(404, description="指定行事曆項目不存在或已無法存取。")
+    if target_item_id:
+        try:
+            target_item_id = int(target_item_id)
+        except ValueError:
+            abort(404, description="指定行事曆項目不存在或已無法存取。")
+    if bool(target_item_kind) != bool(target_item_id):
+        abort(404, description="指定行事曆項目不存在或已無法存取。")
     day_value = request.args.get("day", "").strip()
     if day_value:
         try:
@@ -4115,11 +5132,29 @@ def project_calendar(project_id):
     previous_month = (month_start - timedelta(days=1)).strftime("%Y-%m")
     next_month = month_end.strftime("%Y-%m")
 
+    if target_item_id:
+        target_event = next(
+            (
+                event
+                for event in events
+                if event["kind"] == target_item_kind
+                and event["id"] == target_item_id
+            ),
+            None,
+        )
+        if (
+            target_event is None
+            or selected_day is None
+            or target_event["date"] != selected_day
+        ):
+            abort(404, description="指定行事曆項目不存在、已被移除或已無法存取。")
+
     return render_template_string(
         CALENDAR_PAGE,
         project_id=project_id,
         project_name=project["name"],
         current_username=get_current_username(),
+        theme=theme_context(get_current_theme()),
         members=members,
         month_value=month_value,
         month_label=f"{month_start.year} 年 {month_start.month} 月",

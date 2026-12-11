@@ -319,7 +319,13 @@ class PostgresIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(match, f"CSRF token missing from {path}")
         return match.group(1)
 
-    def register(self, client, username, expected_path="/dashboard"):
+    def register(
+        self,
+        client,
+        username,
+        expected_path="/dashboard",
+        theme="blue",
+    ):
         self.created_usernames.append(username)
         response = client.post(
             "/register",
@@ -327,6 +333,7 @@ class PostgresIntegrationTests(unittest.TestCase):
                 "csrf_token": self.csrf_token(client, "/register"),
                 "username": username,
                 "password": f"correct-horse-battery-{username}",
+                "theme": theme,
             },
             follow_redirects=True,
         )
@@ -358,6 +365,10 @@ class PostgresIntegrationTests(unittest.TestCase):
             follow_redirects=True,
         )
         self.assertEqual(login_response.status_code, 200)
+        self.assertIn(
+            "--color-primary: #2563EB",
+            login_response.get_data(as_text=True),
+        )
 
         project_path = f"/projects/{self.legacy_project_id}"
         calendar_path = f"{project_path}/calendar"
@@ -460,6 +471,20 @@ class PostgresIntegrationTests(unittest.TestCase):
                 ).fetchone()[0],
                 "Legacy date-only task",
             )
+            self.assertEqual(
+                db.execute(
+                    "SELECT theme FROM users WHERE id = ?",
+                    (self.legacy_user_id,),
+                ).fetchone()[0],
+                "blue",
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT theme FROM users WHERE id = ?",
+                    (self.legacy_user_id,),
+                ).fetchone()[0],
+                "blue",
+            )
 
     def test_project_invitation_claim_and_restart_persistence(self):
         app = self.module.app
@@ -467,7 +492,10 @@ class PostgresIntegrationTests(unittest.TestCase):
         bob_username = self.unique_username("postgres-bob")
         charlie_username = self.unique_username("postgres-charlie")
         alice = app.test_client()
-        self.assertEqual(self.register(alice, alice_username).status_code, 200)
+        self.assertEqual(
+            self.register(alice, alice_username, theme="purple").status_code,
+            200,
+        )
 
         create_response = alice.post(
             "/projects/new",
@@ -491,6 +519,11 @@ class PostgresIntegrationTests(unittest.TestCase):
                 "SELECT id FROM members WHERE project_id = ? AND name = 'Bob'",
                 (project_id,),
             ).fetchone()[0]
+            alice_theme = db.execute(
+                "SELECT theme FROM users WHERE username = ?",
+                (alice_username,),
+            ).fetchone()[0]
+        self.assertEqual(alice_theme, "purple")
 
         invitation_response = alice.post(
             f"/projects/{project_id}/invitations",
@@ -530,6 +563,22 @@ class PostgresIntegrationTests(unittest.TestCase):
             follow_redirects=True,
         )
         self.assertEqual(accept_response.status_code, 200)
+
+        alice_relogin = app.test_client()
+        alice_login_response = alice_relogin.post(
+            "/login",
+            data={
+                "csrf_token": self.csrf_token(alice_relogin, "/login"),
+                "username": alice_username,
+                "password": f"correct-horse-battery-{alice_username}",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(alice_login_response.request.path, "/dashboard")
+        self.assertIn(
+            "--color-primary: #6a3a7a",
+            alice_login_response.get_data(as_text=True),
+        )
 
         task_page_path = f"{project_path}/tasks"
         task_response = bob.post(
