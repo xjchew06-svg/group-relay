@@ -20,7 +20,11 @@ from database import connect_database, initialize_postgres
 class PostgresIntegrationTests(unittest.TestCase):
     @classmethod
     def unique_username(cls, prefix):
-        return f"{prefix}-{uuid4().hex}"
+        suffix_length = 32 - len(prefix) - 1
+        username = f"{prefix}-{uuid4().hex[:suffix_length]}"
+        if not re.fullmatch(r"[a-z0-9_.-]{3,32}", username):
+            raise AssertionError(f"Invalid test username: {username}")
+        return username
 
     @classmethod
     def cleanup_test_resources(cls):
@@ -140,6 +144,17 @@ class PostgresIntegrationTests(unittest.TestCase):
             os.environ.pop("SECRET_KEY", None)
         else:
             os.environ["SECRET_KEY"] = cls.previous_secret_key
+
+    @classmethod
+    def load_app_module(cls, app_path):
+        spec = importlib.util.spec_from_file_location(
+            "group_relay_postgres_test_app",
+            app_path,
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
 
     @classmethod
     def setUpClass(cls):
@@ -279,12 +294,7 @@ class PostgresIntegrationTests(unittest.TestCase):
             initialize_postgres(cls.database_url, schema_path)
             initialize_postgres(cls.database_url, schema_path)
 
-            spec = importlib.util.spec_from_file_location(
-                "group_relay_postgres_test_app", app_path
-            )
-            cls.module = importlib.util.module_from_spec(spec)
-            sys.modules[spec.name] = cls.module
-            spec.loader.exec_module(cls.module)
+            cls.module = cls.load_app_module(app_path)
             cls.module.app.config.update(TESTING=True, WTF_CSRF_ENABLED=True)
         except Exception:
             cls.cleanup_test_resources()
@@ -309,9 +319,9 @@ class PostgresIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(match, f"CSRF token missing from {path}")
         return match.group(1)
 
-    def register(self, client, username):
+    def register(self, client, username, expected_path="/projects"):
         self.created_usernames.append(username)
-        return client.post(
+        response = client.post(
             "/register",
             data={
                 "csrf_token": self.csrf_token(client, "/register"),
@@ -320,6 +330,20 @@ class PostgresIntegrationTests(unittest.TestCase):
             },
             follow_redirects=True,
         )
+        response_html = response.get_data(as_text=True)
+        validation_match = re.search(
+            r'<p role="alert">([^<]+)</p>',
+            response_html,
+        )
+        validation_reason = (
+            validation_match.group(1) if validation_match else response_html
+        )
+        self.assertEqual(
+            response.request.path,
+            expected_path,
+            f"Registration failed: {validation_reason}",
+        )
+        return response
 
     def test_legacy_schema_migration_and_calendar_items(self):
         app = self.module.app
@@ -402,21 +426,29 @@ class PostgresIntegrationTests(unittest.TestCase):
             ).fetchone()
 
         self.assertEqual(
-            legacy_task,
-            ("Legacy date-only task", "2026-12-20", None),
+            dict(legacy_task),
+            {
+                "title": "Legacy date-only task",
+                "due_date": "2026-12-20",
+                "due_time": None,
+            },
         )
         self.assertEqual(
-            schedule,
-            ("PostgreSQL migration schedule", "2026-12-21", 1),
+            dict(schedule),
+            {
+                "title": "PostgreSQL migration schedule",
+                "event_date": "2026-12-21",
+                "is_all_day": 1,
+            },
         )
         self.assertEqual(
-            todo,
-            (
-                "PostgreSQL timed todo",
-                "2026-12-22",
-                "14:30",
-                self.legacy_member_id,
-            ),
+            dict(todo),
+            {
+                "title": "PostgreSQL timed todo",
+                "due_date": "2026-12-22",
+                "due_time": "14:30",
+                "owner_id": self.legacy_member_id,
+            },
         )
 
         initialize_postgres(self.database_url, Path(__file__).resolve().parents[1] / "schema_postgres.sql")
@@ -477,9 +509,15 @@ class PostgresIntegrationTests(unittest.TestCase):
 
         bob = app.test_client()
         self.assertEqual(bob.get(invitation_path).status_code, 302)
-        self.assertEqual(
-            self.register(bob, bob_username).status_code,
-            200,
+        bob_registration = self.register(
+            bob,
+            bob_username,
+            expected_path=invitation_path,
+        )
+        self.assertEqual(bob_registration.status_code, 200)
+        self.assertIn(
+            "接受專案邀請",
+            bob_registration.get_data(as_text=True),
         )
         accept_response = bob.post(
             invitation_path,
@@ -532,8 +570,9 @@ class PostgresIntegrationTests(unittest.TestCase):
             404,
         )
 
-        self.module = importlib.reload(self.module)
-        restarted_app = self.module.app
+        app_path = Path(__file__).resolve().parents[1] / "app.py"
+        restarted_module = self.load_app_module(app_path)
+        restarted_app = restarted_module.app
         restarted_app.config.update(TESTING=True, WTF_CSRF_ENABLED=True)
         restarted_bob = restarted_app.test_client()
         login_response = restarted_bob.post(
@@ -550,8 +589,21 @@ class PostgresIntegrationTests(unittest.TestCase):
         self.assertEqual(restarted_project.status_code, 200)
         project_html = restarted_project.get_data(as_text=True)
         self.assertIn("PostgreSQL Shared Project", project_html)
-        self.assertIn("PostgreSQL persistence task", project_html)
-        self.assertIn("Bob", project_html)
+        restarted_tasks = restarted_bob.get(task_page_path)
+        self.assertEqual(restarted_tasks.status_code, 200)
+        task_html = restarted_tasks.get_data(as_text=True)
+        task_card_match = re.search(
+            r'<article class="task-card">\s*'
+            r'<h3>PostgreSQL persistence task</h3>(.*?)</article>',
+            task_html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(task_card_match)
+        task_card = task_card_match.group(1)
+        self.assertRegex(
+            task_card,
+            r"<dt>負責人</dt>\s*<dd>Bob</dd>",
+        )
 
 
 if __name__ == "__main__":
