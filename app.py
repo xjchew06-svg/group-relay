@@ -58,6 +58,13 @@ def not_found(error):
 # 資料庫會建立在 app.py 旁邊。
 DB_PATH = Path(__file__).with_name("group_relay.db")
 DATABASE_URL = database_url_from_environment(os.environ)
+
+# 防止 Vercel 雲端環境誤用本機 SQLite 資料庫
+if os.environ.get("VERCEL") == "1" and not DATABASE_URL:
+    raise RuntimeError("Vercel 部署必須設定 DATABASE_URL。")
+
+
+
 THEMES = {
     "blue": {
         "label": "藍色",
