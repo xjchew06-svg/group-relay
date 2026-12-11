@@ -114,3 +114,12 @@ CREATE INDEX IF NOT EXISTS project_memberships_user_idx
 
 CREATE INDEX IF NOT EXISTS project_invitations_project_idx
     ON project_invitations(project_id, member_id, expires_at);
+
+
+CREATE TABLE IF NOT EXISTS operation_receipts (
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    route TEXT NOT NULL,
+    token TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, route, token)
+);

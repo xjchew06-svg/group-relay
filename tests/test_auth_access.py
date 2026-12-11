@@ -143,6 +143,26 @@ class AuthAccessTests(unittest.TestCase):
         project_path = response.headers["Location"]
         return project_path, int(project_path.rsplit("/", 1)[1])
 
+    def test_phase2b_home_logout_and_duplicate_project(self):
+        client = self.module.app.test_client()
+        home = client.get("/").get_data(as_text=True)
+        self.assertNotIn("<small>GROUP RELAY</small>", home)
+        self.assertEqual(self.register(client, "phase2b-owner").status_code, 200)
+        page = client.get("/projects/new").get_data(as_text=True)
+        token = re.search(r'name="operation_token" value="([0-9a-f]{32})"', page)
+        self.assertIsNotNone(token)
+        data = {"csrf_token": self.csrf_token(client, "/projects/new"),
+                "operation_token": token.group(1), "project_name": "Phase2B solo",
+                "count": "1", "owner_member_index": "0", "member_name": ["Solo"],
+                "group": [""], "skills": [""]}
+        for _ in range(2):
+            self.assertEqual(client.post("/projects/new", data=data).status_code, 302)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM projects WHERE name = ?",
+                                        ("Phase2B solo",)).fetchone()[0], 1)
+        response = client.post("/logout", data={"csrf_token": self.csrf_token(client, "/dashboard")})
+        self.assertEqual(response.headers["Location"], "/")
+
     def test_calendar_item_crud_and_task_sharing(self):
         app = self.module.app
         alice = app.test_client()

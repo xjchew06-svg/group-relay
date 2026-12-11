@@ -358,6 +358,14 @@ def initialize_sqlite():
 
 if DATABASE_URL is None:
     initialize_sqlite()
+    with closing(connect_db()) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS operation_receipts (
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    route TEXT NOT NULL,
+    token TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, route, token)
+)""")
 
 
 @app.cli.command("db-init")
@@ -616,7 +624,7 @@ PAGE = """
                             <a data-invite-link href="{{ message }}">{{ message }}</a> <button type="button" data-copy-invite>複製邀請連結</button> <span aria-live="polite" data-copy-status></span>
                         </p>
                     {% else %}
-                        <p role="status">{{ message }}</p>
+                        <p class="relay-notice" role="status">{{ message }}</p>
                     {% endif %}
                 {% endfor %}
             {% endif %}
@@ -1470,7 +1478,7 @@ PROJECT_LAYOUT = """
                         <a data-invite-link href="{{ message }}">{{ message }}</a> <button type="button" data-copy-invite>複製邀請連結</button> <span aria-live="polite" data-copy-status></span>
                     </p>
                 {% else %}
-                    <p role="status">{{ message }}</p>
+                    <p class="relay-notice" role="status">{{ message }}</p>
                 {% endif %}
             {% endfor %}
         {% endif %}
@@ -3900,7 +3908,7 @@ def render_project_page(context, active_page, page_title, content_template, **va
 HOME_PAGE = """
 <!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小組接力</title><style>
 *{box-sizing:border-box}body{margin:0;background:#fafafa;color:#262626;font:16px/1.6 system-ui,sans-serif}main{max-width:1040px;margin:auto;padding:20px}h1{font-size:clamp(32px,5vw,54px);line-height:1.2;margin:12px 0}p{color:#626262}.hero{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:center;padding:48px 0}.sample{background:white;border:1px solid #ddd;border-radius:12px;padding:24px}.sample p{border-top:1px solid #eee;padding-top:10px}.progress{height:6px;background:#eee;border-radius:6px;overflow:hidden}.progress span{display:block;width:75%;height:100%;background:#525252}.features{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;border-top:1px solid #ddd;padding:24px 0}.features p{font-size:14px}@media(max-width:650px){.hero{grid-template-columns:1fr;gap:24px;padding:24px 0}.features{grid-template-columns:1fr 1fr}}
-</style></head><body><main><header class="relay-nav"><a href="{{ url_for('home') }}"><strong>小組接力</strong></a><nav aria-label="帳號"><a href="{{ url_for('login') }}">登入</a><a class="relay-cta" href="{{ url_for('register') }}">註冊</a></nav></header><section class="hero"><div><small>GROUP RELAY</small><h1>讓合作更簡單。</h1><p>分配任務、掌握進度、安排時間。讓團隊的每一步都有方向。</p><a class="relay-cta" href="{{ url_for('register') }}">開始使用 →</a></div><div class="sample"><small>工作空間預覽 · 示範資料</small><h2>期末專案</h2><p>團隊進度 75%</p><div class="progress"><span></span></div><p>✓ 資料整理 · 已完成</p><p>○ 簡報製作 · 進行中</p><p>小組討論 · 明天 14:00</p></div></section><section class="features"><div><strong>任務分工</strong><p>清楚掌握每個人的工作。</p></div><div><strong>進度追蹤</strong><p>了解團隊目前的進度。</p></div><div><strong>整合行事曆</strong><p>集中管理重要日期。</p></div><div><strong>共同約時間</strong><p>找到適合大家的時段。</p></div></section></main></body></html>
+</style></head><body><main><header class="relay-nav"><a href="{{ url_for('home') }}"><strong>小組接力</strong></a><nav aria-label="帳號"><a href="{{ url_for('login') }}">登入</a><a class="relay-cta" href="{{ url_for('register') }}">註冊</a></nav></header><section class="hero"><div><h1>讓合作更簡單。</h1><p>分配任務、掌握進度、安排時間。讓團隊的每一步都有方向。</p><a class="relay-cta" href="{{ url_for('register') }}">開始使用 →</a></div><div class="sample"><small>工作空間預覽 · 示範資料</small><h2>期末專案</h2><p>團隊進度 75%</p><div class="progress"><span></span></div><p>✓ 資料整理 · 已完成</p><p>○ 簡報製作 · 進行中</p><p>小組討論 · 明天 14:00</p></div></section><section class="features"><div><strong>任務分工</strong><p>清楚掌握每個人的工作。</p></div><div><strong>進度追蹤</strong><p>了解團隊目前的進度。</p></div><div><strong>整合行事曆</strong><p>集中管理重要日期。</p></div><div><strong>共同約時間</strong><p>找到適合大家的時段。</p></div></section></main></body></html>
 """
 
 @app.get("/")
@@ -4035,7 +4043,7 @@ def login():
 @login_required
 def logout():
     session.clear()
-    return redirect(url_for("login"))
+    return redirect(url_for("home"))
 
 
 def format_dashboard_date(value):
@@ -4347,6 +4355,23 @@ def update_theme():
     return jsonify(theme=requested_theme)
 
 
+def reserve_operation(db):
+    # Older clients without a form token retain their existing behavior.
+    token = request.form.get("operation_token", "")
+    if not token:
+        return True
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        abort(400, description="操作識別碼無效，請重新整理頁面。")
+    now = datetime.now(timezone.utc)
+    user_id = session["user_id"]
+    db.execute("DELETE FROM operation_receipts WHERE user_id = ? AND created_at < ?",
+               (user_id, (now - timedelta(days=7)).isoformat()))
+    result = db.execute("""INSERT INTO operation_receipts (user_id, route, token, created_at)
+        VALUES (?, ?, ?, ?) ON CONFLICT (user_id, route, token) DO NOTHING""",
+        (user_id, request.path, token, now.isoformat()))
+    return result.rowcount == 1
+
+
 @app.route("/projects/new", methods=["GET", "POST"])
 @login_required
 def create_project():
@@ -4373,6 +4398,8 @@ def create_project():
             error = "請填寫專案名稱、每位組員姓名，並標記自己的組員資料。"
         else:
             with closing(connect_db()) as db, db:
+                if not reserve_operation(db):
+                    return redirect(url_for("personal_dashboard"))
                 result = db.execute(
                     "INSERT INTO projects (name) VALUES (?) RETURNING id",
                     (project_name,),
@@ -4573,6 +4600,8 @@ def accept_invitation(token):
                 """,
                 (project_id, session["user_id"], member_id),
             )
+        session.pop("_next", None)
+        flash(f"成功加入專案！你已以組員身分加入「{invitation['project_name']}」。", "success")
         return redirect(url_for("project_page", project_id=project_id))
 
     return render_template_string(
@@ -4637,6 +4666,8 @@ def project_tasks_page(project_id):
             if not 1 <= len(title) <= 100:
                 task_error = "請輸入 1 到 100 字的任務名稱。"
             if task_error is None:
+                if not reserve_operation(db):
+                    return redirect(url_for("project_tasks_page", project_id=project_id))
                 db.execute(
                     """
                     INSERT INTO tasks (project_id, title, due_date, due_time)
@@ -5165,6 +5196,8 @@ def save_calendar_item(project_id):
 
     with closing(connect_db()) as db, db:
         membership = require_project_membership(db, project_id)
+        if not reserve_operation(db):
+            return redirect_to_calendar(project_id, month, member_id, event_date)
         now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
         if kind == "schedule":
@@ -5639,6 +5672,8 @@ def project_meetings_page(project_id):
         if not set(participant_ids).issubset(project_member_ids):
             abort(400, description="參加者必須已加入目前專案。")
 
+        if not reserve_operation(db):
+            return redirect(url_for("project_meetings_page", project_id=project_id))
         result = db.execute(
             """
             INSERT INTO meetings (project_id, title, organizer_id)
@@ -5777,11 +5812,16 @@ PHASE2_SCRIPT = r"""
 
 RELAY_DESIGN = '<style id="relay-design">\nbody {font-family: system-ui, -apple-system, "Noto Sans TC", sans-serif;}\nbody :is(input,select,textarea) {color:var(--color-text, #262626);}\nbody[style*="--color-bg: #121517"] :is(a,.project-card h2,.status) {color:#f4f6f5;}\nbody[style*="--color-bg: #121517"] {color-scheme:dark;}\nbody[style*="--color-bg: #121517"] :is(input,select,textarea) {background:var(--color-surface);}\nbody[style*="--color-bg: #121517"] :is(button,.project-nav a) {border-color:var(--color-border);}\n.relay-nav {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 0;border-bottom:1px solid var(--color-border,#ddd);margin-bottom:24px;}\n.relay-nav a {text-decoration:none;color:inherit;}\n.relay-nav nav {display:flex;align-items:center;gap:16px;}\n.relay-nav .relay-cta,.relay-cta {display:inline-block;background:#262626;color:white!important;border-radius:8px;padding:10px 16px;text-decoration:none;}\n.relay-invite {padding:14px;border:1px solid var(--color-border,#ddd);border-radius:10px;background:var(--color-bg,#f7f7f7);overflow-wrap:anywhere;}\n</style>'
 
+RELAY_PHASE2B = '\n<style id="relay-phase2b">\n.relay-notice {padding:12px 16px;border:1px solid var(--color-border,#b7c9bb);border-radius:10px;background:var(--color-surface,#fff);color:var(--color-text,#18231b);border-left:4px solid #23825d;overflow-wrap:anywhere;}\nbody[style*="--color-bg: #121517"] :is(.calendar-items li,.calendar-items li[data-kind],.project-card:hover,.calendar-day-link:hover) {background:#30363a;color:#f4f6f5;}\nbody[style*="--color-bg: #121517"] :is(.project-nav a[aria-current],.status,.project-card h2) {color:#f4f6f5;}\nbody[style*="--color-bg: #121517"] :is(.progress-bar) {background:#aeb8b1;}\nbody[style*="--color-bg: #121517"] :is(.calendar-items li a,.calendar-day-link) {color:#f4f6f5;}\nbody[style*="--color-bg: #121517"] :is(.task-status--pending,.task-status--active,.task-status--review,.task-status--done) {color:#18231b;}\n</style>\n'
+
 @app.after_request
 def add_phase2_interactions(response):
     if response.mimetype == "text/html" and not response.direct_passthrough:
         html = response.get_data(as_text=True)
-        html = html.replace("</head>", RELAY_DESIGN + "</head>", 1)
+        html = re.sub(r'(<form\b[^>]*\bmethod=["\']post["\'][^>]*>)',
+                      lambda m: m.group(1) + '<input type="hidden" name="operation_token" value="' + secrets.token_hex(16) + '">',
+                      html, flags=re.IGNORECASE)
+        html = html.replace("</head>", RELAY_DESIGN + RELAY_PHASE2B + "</head>", 1)
         if "</body>" in html:
             response.set_data(html.replace("</body>", PHASE2_SCRIPT + "</body>", 1))
     if response.mimetype == "text/html":
