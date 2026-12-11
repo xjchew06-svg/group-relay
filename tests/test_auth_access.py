@@ -795,7 +795,7 @@ class AuthAccessTests(unittest.TestCase):
         self.assertIn("＋1 項", calendar_html)
         self.assertIn("member_id=", calendar_html)
         self.assertEqual(
-            alice.get(f"{project_path}/calendar.ics").status_code, 200
+            alice.get(f"{project_path}/calendar.ics").status_code, 404
         )
         self.assertEqual(bob.get(project_path).status_code, 200)
 

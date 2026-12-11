@@ -11,7 +11,6 @@ from urllib.parse import urlsplit
 import click
 from flask import (
     Flask,
-    Response,
     abort,
     flash,
     jsonify,
@@ -721,11 +720,11 @@ PAGE = """
                         <legend>候選時段 {{ slot_number }}</legend>
                         <label>開始
                             <input type="datetime-local" name="slot_start"
-                                   {% if slot_number <= 3 %}required{% endif %}>
+                                   {% if slot_number <= 2 %}required{% endif %}>
                         </label>
                         <label>結束
                             <input type="datetime-local" name="slot_end"
-                               {% if slot_number <= 3 %}required{% endif %}>
+                               {% if slot_number <= 2 %}required{% endif %}>
                         </label>
                     </fieldset>
                 {% endfor %}
@@ -1684,11 +1683,11 @@ MEETINGS_PAGE = """
                 <legend>候選時段 {{ slot_number }}</legend>
                 <label>開始
                     <input type="datetime-local" name="slot_start"
-                           {% if slot_number <= 3 %}required{% endif %}>
+                           {% if slot_number <= 2 %}required{% endif %}>
                 </label>
                 <label>結束
                     <input type="datetime-local" name="slot_end"
-                           {% if slot_number <= 3 %}required{% endif %}>
+                           {% if slot_number <= 2 %}required{% endif %}>
                 </label>
             </fieldset>
         {% endfor %}
@@ -3196,6 +3195,8 @@ CALENDAR_PAGE = """
             border: 1px solid var(--color-border);
             border-radius: 8px;
         }
+        .calendar-kind label { display: inline-flex; align-items: center; gap: 8px; margin: 8px 16px 8px 0; }
+        .calendar-kind input[type="radio"] { width: 18px; height: 18px; min-height: 0; padding: 0; margin: 0; flex: none; }
         .dialog-actions {
             display: flex;
             flex-wrap: wrap;
@@ -3293,15 +3294,6 @@ CALENDAR_PAGE = """
         </select>
         <button type="submit">查看</button>
     </form>
-    <p>
-        <a href="{{ url_for('export_calendar_ics',
-                            project_id=project_id,
-                            month=month_value,
-                            member_id=member_filter) }}">
-            匯出 .ics
-        </a>
-    </p>
-
     {% macro show_item(item) %}
         <strong>{{ item.label }}</strong>｜{{ item.title }}（{{ item.time_text }}）
         {% if item.owner_name %}｜負責人：{{ item.owner_name }}{% endif %}
@@ -3489,7 +3481,7 @@ CALENDAR_PAGE = """
             <input type="hidden" name="edit_id" value="{{ editing_item.id if editing_item else '' }}">
 
             <h2>{{ '編輯項目' if editing_item else '新增項目' }}</h2>
-            <fieldset>
+            <fieldset class="calendar-kind">
                 <legend>項目類型</legend>
                 <label><input type="radio" name="kind" value="schedule"
                     {% if (editing_item and edit_kind == 'schedule') or
@@ -4873,133 +4865,6 @@ def load_cancelled_tasks(db, project_id, member_id):
     return db.execute(query, params).fetchall()
 
 
-def escape_ical_text(value):
-    return (
-        str(value)
-        .replace("\\", "\\\\")
-        .replace("\r\n", "\n")
-        .replace("\r", "\n")
-        .replace("\n", "\\n")
-        .replace(",", "\\,")
-        .replace(";", "\\;")
-    )
-
-
-def fold_ical_line(line):
-    folded = []
-    current = ""
-    current_size = 0
-    for character in line:
-        character_size = len(character.encode("utf-8"))
-        if current and current_size + character_size > 75:
-            folded.append(current)
-            current = " " + character
-            current_size = 1 + character_size
-        else:
-            current += character
-            current_size += character_size
-    folded.append(current)
-    return "\r\n".join(folded)
-
-
-def make_ical_calendar(project_name, project_id, month_value, events):
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    lines = [
-        "BEGIN:VCALENDAR",
-        "VERSION:2.0",
-        "PRODID:-//Group Relay//Calendar//ZH",
-        "CALSCALE:GREGORIAN",
-        "METHOD:PUBLISH",
-        f"X-WR-CALNAME:{escape_ical_text(project_name)} - {month_value}",
-        "BEGIN:VTIMEZONE",
-        "TZID:Asia/Taipei",
-        "X-LIC-LOCATION:Asia/Taipei",
-        "BEGIN:STANDARD",
-        "DTSTART:19790101T000000",
-        "TZOFFSETFROM:+0800",
-        "TZOFFSETTO:+0800",
-        "TZNAME:Taipei Standard Time",
-        "END:STANDARD",
-        "END:VTIMEZONE",
-    ]
-
-    for event in events:
-        if event["kind"] == "task":
-            due_date = event["date"]
-            summary = f"任務截止：{event['title']}"
-            description = f"狀態：{event['status']}"
-            if event["owner_name"]:
-                description += f"；負責人：{event['owner_name']}"
-            if event["status"] == "已完成":
-                summary = f"已完成｜{summary}"
-            if event["sort_time"]:
-                start = datetime.combine(
-                    due_date,
-                    datetime.strptime(event["sort_time"], "%H:%M").time(),
-                )
-                lines.extend([
-                    "BEGIN:VEVENT",
-                    f"UID:task-{project_id}-{event['id']}@group-relay",
-                    f"DTSTAMP:{timestamp}",
-                    f"DTSTART;TZID=Asia/Taipei:{start:%Y%m%dT%H%M%S}",
-                    f"DTEND;TZID=Asia/Taipei:{(start + timedelta(minutes=30)):%Y%m%dT%H%M%S}",
-                    f"SUMMARY:{escape_ical_text(summary)}",
-                    f"DESCRIPTION:{escape_ical_text(description)}",
-                    "CATEGORIES:任務截止",
-                    "END:VEVENT",
-                ])
-            else:
-                lines.extend([
-                    "BEGIN:VEVENT",
-                    f"UID:task-{project_id}-{event['id']}@group-relay",
-                    f"DTSTAMP:{timestamp}",
-                    f"DTSTART;VALUE=DATE:{due_date:%Y%m%d}",
-                    f"DTEND;VALUE=DATE:{(due_date + timedelta(days=1)):%Y%m%d}",
-                    f"SUMMARY:{escape_ical_text(summary)}",
-                    f"DESCRIPTION:{escape_ical_text(description)}",
-                    "CATEGORIES:任務截止",
-                    "END:VEVENT",
-                ])
-        elif event["kind"] == "schedule":
-            if event["sort_time"]:
-                lines.extend([
-                    "BEGIN:VEVENT",
-                    f"UID:schedule-{project_id}-{event['id']}@group-relay",
-                    f"DTSTAMP:{timestamp}",
-                    f"DTSTART;TZID=Asia/Taipei:{event['starts_at']:%Y%m%dT%H%M%S}",
-                    f"DTEND;TZID=Asia/Taipei:{event['ends_at']:%Y%m%dT%H%M%S}",
-                    f"SUMMARY:{escape_ical_text(event['title'])}",
-                    "CATEGORIES:行程",
-                    "END:VEVENT",
-                ])
-            else:
-                due_date = event["date"]
-                lines.extend([
-                    "BEGIN:VEVENT",
-                    f"UID:schedule-{project_id}-{event['id']}@group-relay",
-                    f"DTSTAMP:{timestamp}",
-                    f"DTSTART;VALUE=DATE:{due_date:%Y%m%d}",
-                    f"DTEND;VALUE=DATE:{(due_date + timedelta(days=1)):%Y%m%d}",
-                    f"SUMMARY:{escape_ical_text(event['title'])}",
-                    "CATEGORIES:行程",
-                    "END:VEVENT",
-                ])
-        else:
-            lines.extend([
-                "BEGIN:VEVENT",
-                f"UID:meeting-{project_id}-{event['id']}@group-relay",
-                f"DTSTAMP:{timestamp}",
-                f"DTSTART;TZID=Asia/Taipei:{event['starts_at']:%Y%m%dT%H%M%S}",
-                f"DTEND;TZID=Asia/Taipei:{event['ends_at']:%Y%m%dT%H%M%S}",
-                f"SUMMARY:{escape_ical_text('會議：' + event['title'])}",
-                "CATEGORIES:會議",
-                "END:VEVENT",
-            ])
-
-    lines.append("END:VCALENDAR")
-    return "\r\n".join(fold_ical_line(line) for line in lines) + "\r\n"
-
-
 @app.get("/projects/<int:project_id>/calendar")
 @login_required
 def project_calendar(project_id):
@@ -5471,37 +5336,6 @@ def restore_calendar_task(project_id, task_id):
     return redirect_to_calendar(project_id, month, member_id, day)
 
 
-@app.get("/projects/<int:project_id>/calendar.ics")
-@login_required
-def export_calendar_ics(project_id):
-    month_value, month_start, month_end = parse_calendar_month(
-        request.args.get("month", "").strip()
-    )
-    with closing(connect_db()) as db, db:
-        project = db.execute(
-            "SELECT name FROM projects WHERE id = ?",
-            (project_id,),
-        ).fetchone()
-        if project is None:
-            abort(404)
-        require_project_membership(db, project_id)
-        selected_member_id = resolve_calendar_member(
-            db, project_id, request.args.get("member_id", "")
-        )
-        events = load_calendar_events(
-            db, project_id, month_start, month_end, selected_member_id
-        )
-
-    response = Response(
-        make_ical_calendar(project["name"], project_id, month_value, events),
-        content_type="text/calendar; charset=utf-8",
-    )
-    response.headers["Content-Disposition"] = (
-        f'attachment; filename="group-relay-{project_id}-{month_value}.ics"'
-    )
-    return response
-
-
 @app.post("/tasks/<int:task_id>/claim")
 @login_required
 def claim_task(task_id):
@@ -5676,7 +5510,7 @@ def project_meetings_page(project_id):
     if not participant_ids or len(set(participant_ids)) != len(participant_ids):
         abort(400, description="請選擇至少一位且不重複的參加者。")
     if len(start_values) != len(end_values) or len(start_values) > 5:
-        abort(400, description="請提供 3 到 5 個完整的候選時段。")
+        abort(400, description="請提供 2 到 5 個完整的候選時段。")
 
     slots = []
     for start_value, end_value in zip(start_values, end_values):
@@ -5696,8 +5530,8 @@ def project_meetings_page(project_id):
         if end <= start:
             abort(400, description="候選時段的結束時間必須晚於開始時間。")
         slots.append((start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")))
-    if not 3 <= len(slots) <= 5:
-        abort(400, description="請提供 3 到 5 個候選時段。")
+    if not 2 <= len(slots) <= 5:
+        abort(400, description="請提供 2 到 5 個候選時段。")
 
     with closing(connect_db()) as db, db:
         project = db.execute(

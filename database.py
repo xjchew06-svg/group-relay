@@ -57,7 +57,13 @@ class PostgresConnection:
         return Cursor(self._connection.execute(query.replace("?", "%s"), params))
 
     def executemany(self, query, params):
-        return Cursor(self._connection.executemany(query.replace("?", "%s"), params))
+        cursor = self._connection.cursor()
+        try:
+            cursor.executemany(query.replace("?", "%s"), params)
+        except Exception:
+            cursor.close()
+            raise
+        return Cursor(cursor)
 
     def close(self):
         self._connection.close()
