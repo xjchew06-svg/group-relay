@@ -541,7 +541,7 @@ class PostgresIntegrationTests(unittest.TestCase):
         invitation_path = f"/invites/{invitation_match.group(1)}"
 
         bob = app.test_client()
-        self.assertEqual(bob.get(invitation_path).status_code, 302)
+        self.assertEqual(bob.get(invitation_path).status_code, 200)
         bob_registration = self.register(
             bob,
             bob_username,

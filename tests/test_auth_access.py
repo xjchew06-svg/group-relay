@@ -510,7 +510,15 @@ class AuthAccessTests(unittest.TestCase):
         self.assertEqual(alice.get(expired_path).status_code, 404)
 
         bob = app.test_client()
-        self.assertEqual(bob.get(invitation_path).status_code, 302)
+        landing = bob.get(invitation_path)
+        self.assertEqual(landing.status_code, 200)
+        self.assertIn('href="/register"', landing.get_data(as_text=True))
+        wrong_account = self.register(bob, "wrong-invite-account")
+        self.assertIn("wrong-invite-account", wrong_account.get_data(as_text=True))
+        switched = bob.post(invitation_path + "/switch", data={
+            "csrf_token": self.csrf_token(bob, invitation_path),
+        })
+        self.assertEqual(switched.status_code, 302)
         invitation_page = self.register(bob, "bob")
         self.assertEqual(invitation_page.request.path, invitation_path)
         self.assertIn("接受專案邀請", invitation_page.get_data(as_text=True))

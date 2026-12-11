@@ -607,7 +607,7 @@ PAGE = """
                 {% for category, message in messages %}
                     {% if category == 'invitation' %}
                         <p role="status">邀請連結（請在 7 天內使用一次）：
-                            <a href="{{ message }}">{{ message }}</a>
+                            <a data-invite-link href="{{ message }}">{{ message }}</a> <button type="button" data-copy-invite>複製邀請連結</button> <span aria-live="polite" data-copy-status></span>
                         </p>
                     {% else %}
                         <p role="status">{{ message }}</p>
@@ -776,9 +776,9 @@ PAGE = """
                                 <label>我的回覆
                                     <select name="answer" required>
                                         <option value="">請選擇</option>
-                                        <option value="可以">可以</option>
-                                        <option value="勉強可以">勉強可以</option>
-                                        <option value="不行">不行</option>
+                                        <option value="可以" {% if slot.answers.get(current_member_id) == '可以' %}selected{% endif %}>可以</option>
+                                        <option value="勉強可以" {% if slot.answers.get(current_member_id) == '勉強可以' %}selected{% endif %}>勉強可以</option>
+                                        <option value="不行" {% if slot.answers.get(current_member_id) == '不行' %}selected{% endif %}>不行</option>
                                     </select>
                                 </label>
                                 <button type="submit">儲存回覆</button>
@@ -1461,7 +1461,7 @@ PROJECT_LAYOUT = """
             {% for category, message in messages %}
                 {% if category == 'invitation' %}
                     <p role="status">邀請連結（請在 7 天內使用一次）：
-                        <a href="{{ message }}">{{ message }}</a>
+                        <a data-invite-link href="{{ message }}">{{ message }}</a> <button type="button" data-copy-invite>複製邀請連結</button> <span aria-live="polite" data-copy-status></span>
                     </p>
                 {% else %}
                     <p role="status">{{ message }}</p>
@@ -1730,9 +1730,9 @@ MEETINGS_PAGE = """
                         <label>我的回覆
                             <select name="answer" required>
                                 <option value="">請選擇</option>
-                                <option value="可以">可以</option>
-                                <option value="勉強可以">勉強可以</option>
-                                <option value="不行">不行</option>
+                                <option value="可以" {% if slot.answers.get(current_member_id) == '可以' %}selected{% endif %}>可以</option>
+                                <option value="勉強可以" {% if slot.answers.get(current_member_id) == '勉強可以' %}selected{% endif %}>勉強可以</option>
+                                <option value="不行" {% if slot.answers.get(current_member_id) == '不行' %}selected{% endif %}>不行</option>
                             </select>
                         </label>
                         <button type="submit">儲存回覆</button>
@@ -2999,10 +2999,20 @@ INVITATION_PAGE = """
     <h1>接受專案邀請</h1>
     <p>專案：{{ project_name }}</p>
     <p>加入身分：{{ member_name }}</p>
+    {% if username %}
+    <p>目前登入帳號：{{ username }}。請確認這是你要使用的帳號。</p>
     <form method="post">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button type="submit">以 {{ username }} 的帳號加入</button>
     </form>
+    <form method="post" action="{{ url_for('switch_invitation_account', token=token) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit">切換帳號／註冊新帳號</button>
+    </form>
+    {% else %}
+    <p>請先登入或註冊，再確認加入專案。</p>
+    <a href="{{ url_for('login') }}">登入</a> · <a href="{{ url_for('register') }}">註冊</a>
+    {% endif %}
     <p><a href="{{ url_for('personal_dashboard') }}">取消並回到個人總覽</a></p>
 </body>
 </html>
@@ -3666,6 +3676,7 @@ def load_meeting_views(db, project_id):
                 "starts_display": start.strftime("%Y-%m-%d %H:%M"),
                 "ends_display": end.strftime("%Y-%m-%d %H:%M"),
                 "responses": response_details,
+                "answers": answers,
                 "missing_names": missing_names,
                 "unavailable_names": unavailable_names,
                 "can_count": can_count,
@@ -4449,8 +4460,9 @@ def accept_invitation(token):
         abort(404)
 
     if session.get("user_id") is None:
-        session["_next"] = request.full_path.rstrip("?")
-        return redirect(url_for("login"))
+        session["_next"] = request.path
+        if request.method == "POST":
+            return redirect(url_for("login"))
 
     if request.method == "POST":
         with closing(connect_db()) as db, db:
@@ -4505,7 +4517,16 @@ def accept_invitation(token):
         project_name=invitation["project_name"],
         member_name=invitation["member_name"],
         username=get_current_username(),
+        token=token,
     )
+
+
+@app.post("/invites/<token>/switch")
+@login_required
+def switch_invitation_account(token):
+    session.clear()
+    session["_next"] = url_for("accept_invitation", token=token)
+    return redirect(url_for("login"))
 
 
 @app.get("/projects/<int:project_id>")
@@ -5634,6 +5655,70 @@ def respond_to_meeting_slot(meeting_id, slot_id):
 
     return redirect(url_for("project_meetings_page", project_id=project_id))
 
+
+
+PHASE2_SCRIPT = r"""
+<script>
+(() => {
+  async function copyInvite(button) {
+    const parent = button.parentElement;
+    const link = parent.querySelector('[data-invite-link]');
+    const status = parent.querySelector('[data-copy-status]');
+    try { await navigator.clipboard.writeText(link.href); status.textContent = '已複製'; }
+    catch (_) { status.textContent = '無法自動複製，請手動選取連結。'; }
+  }
+  document.querySelectorAll('[data-copy-invite]').forEach(button => {
+    button.addEventListener('click', () => copyInvite(button));
+    copyInvite(button);
+  });
+  document.addEventListener('submit', async event => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || form.method.toLowerCase() !== 'post' || event.defaultPrevented) return;
+    if (form.dataset.phase2Busy) { event.preventDefault(); return; }
+    const vote = /\/meetings\/\d+\/slots\/\d+\/responses$/.test(new URL(form.action).pathname);
+    const button = event.submitter || form.querySelector('button[type=submit]');
+    const original = button && button.textContent;
+    const payload = new FormData(form);
+    if (event.submitter && event.submitter.name) payload.append(event.submitter.name, event.submitter.value);
+    form.dataset.phase2Busy = '1';
+    if (button) button.textContent = '處理中…請稍候';
+    if (!vote) {
+      // Keep the submitter enabled so its name/value is submitted normally.
+      return;
+    }
+    event.preventDefault();
+    const select = form.querySelector('select[name=answer]');
+    if (button) button.disabled = true;
+    if (select) select.disabled = true;
+    let status = form.querySelector('[data-vote-status]');
+    if (!status) { status = document.createElement('p'); status.dataset.voteStatus = '1'; status.setAttribute('role','status'); form.append(status); }
+    try {
+      const response = await fetch(form.action, {method:'POST', body:payload, credentials:'same-origin'});
+      if (!response.ok) throw Error('HTTP ' + response.status);
+      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const updated = Array.from(doc.querySelectorAll('form')).find(f => new URL(f.getAttribute('action') || '', location.origin).pathname === new URL(form.action).pathname);
+      const article = form.closest('article');
+      const fresh = updated && updated.closest('article');
+      if (!article || !fresh) throw Error('無法確認回覆，請重新整理檢查登入狀態');
+      const y = window.scrollY;
+      article.replaceWith(fresh);
+      const msg = document.createElement('p'); msg.setAttribute('role','status'); msg.textContent = '回覆已儲存'; fresh.append(msg);
+      window.scrollTo(0,y);
+    } catch (error) { status.textContent = '未能確認儲存結果，請重試或重新整理。' + error.message; }
+    finally { delete form.dataset.phase2Busy; if (button) {button.disabled=false; button.textContent=original;} if(select) select.disabled=false; }
+  });
+  window.addEventListener('pageshow', event => { if(event.persisted) location.reload(); });
+})();
+</script>
+"""
+
+@app.after_request
+def add_phase2_interactions(response):
+    if response.status_code == 200 and response.mimetype == "text/html" and not response.direct_passthrough:
+        html = response.get_data(as_text=True)
+        if "</body>" in html:
+            response.set_data(html.replace("</body>", PHASE2_SCRIPT + "</body>", 1))
+    return response
 
 @app.post("/meetings/<int:meeting_id>/finalize")
 @login_required
