@@ -1,5 +1,8 @@
 import calendar
+import urllib.request
+import urllib.error
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -11,6 +14,7 @@ from urllib.parse import urlsplit
 import click
 from flask import (
     Flask,
+    Response,
     abort,
     flash,
     jsonify,
@@ -20,7 +24,8 @@ from flask import (
     session,
     url_for,
 )
-from flask_wtf.csrf import CSRFProtect
+from flask_wtf.csrf import CSRFProtect, generate_csrf
+from markupsafe import escape
 from werkzeug.security import check_password_hash, generate_password_hash
 from database import (
     IntegrityError,
@@ -180,6 +185,7 @@ def get_project_membership(db, project_id, user_id):
             AND members.project_id = project_memberships.project_id
         WHERE project_memberships.project_id = ?
             AND project_memberships.user_id = ?
+            AND EXISTS (SELECT 1 FROM projects WHERE id=project_memberships.project_id AND deleted_at IS NULL)
         """,
         (project_id, user_id),
     ).fetchone()
@@ -190,6 +196,17 @@ def require_project_membership(db, project_id):
     if membership is None:
         abort(404)
     return membership
+
+
+@app.before_request
+def validate_session_version():
+    uid = session.get("user_id")
+    if uid is None:
+        return
+    with closing(connect_db()) as db, db:
+        row = db.execute("SELECT session_version FROM users WHERE id=?", (uid,)).fetchone()
+    if row is None or session.get("session_version", 0) != row[0]:
+        session.clear()
 
 
 def login_required(view):
@@ -219,6 +236,8 @@ def initialize_sqlite():
                 name TEXT NOT NULL
             )
         """)
+        if "deleted_at" not in {row[1] for row in db.execute("PRAGMA table_info(projects)").fetchall()}:
+            db.execute("ALTER TABLE projects ADD COLUMN deleted_at TEXT")
         db.execute("""
             CREATE TABLE IF NOT EXISTS members (
                 id INTEGER PRIMARY KEY,
@@ -237,6 +256,10 @@ def initialize_sqlite():
                 status TEXT NOT NULL DEFAULT '待認領'
             )
         """)
+        member_columns = {column[1] for column in db.execute("PRAGMA table_info(members)")}
+        for column, kind in (("removed_at", "TEXT"), ("removed_user_id", "BIGINT"), ("removal_history", "TEXT")):
+            if column not in member_columns:
+                db.execute(f"ALTER TABLE members ADD COLUMN {column} {kind}")
         # 第一次執行時，替現有任務表補上負責人欄位。
         columns = {column[1] for column in db.execute("PRAGMA table_info(tasks)")}
         if "owner_id" not in columns:
@@ -255,6 +278,10 @@ def initialize_sqlite():
             db.execute("ALTER TABLE tasks ADD COLUMN cancelled_by INTEGER REFERENCES members(id)")
         if "previous_status" not in columns:
             db.execute("ALTER TABLE tasks ADD COLUMN previous_status TEXT")
+        for column, definition in [('progress_percent', 'INTEGER NOT NULL DEFAULT 0 CHECK (progress_percent BETWEEN 0 AND 100)'), ('work_state', "TEXT NOT NULL DEFAULT '正常進行'"), ('progress_done', "TEXT NOT NULL DEFAULT ''"), ('progress_next', "TEXT NOT NULL DEFAULT ''"), ('progress_note', "TEXT NOT NULL DEFAULT ''"), ('progress_updated_at', 'TEXT')]:
+            if column not in columns:
+                db.execute(f"ALTER TABLE tasks ADD COLUMN {column} {definition}")
+        db.execute("""CREATE TABLE IF NOT EXISTS task_progress_history (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), member_id INTEGER NOT NULL REFERENCES members(id), progress_percent INTEGER NOT NULL, work_state TEXT NOT NULL, progress_done TEXT NOT NULL, progress_next TEXT NOT NULL, progress_note TEXT NOT NULL, created_at TEXT NOT NULL)""")
         db.execute("""
             CREATE TABLE IF NOT EXISTS calendar_events (
                 id INTEGER PRIMARY KEY,
@@ -322,6 +349,18 @@ def initialize_sqlite():
             db.execute(
                 "ALTER TABLE users ADD COLUMN theme TEXT NOT NULL DEFAULT 'blue'"
             )
+        if "session_version" not in user_columns:
+            db.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0")
+        if "verified_email" not in user_columns:
+            db.execute("ALTER TABLE users ADD COLUMN verified_email TEXT")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_verified_email_idx ON users(verified_email)")
+        db.execute("""CREATE TABLE IF NOT EXISTS recovery_tokens (
+            token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            purpose TEXT NOT NULL, email TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS recovery_limits (
+            scope TEXT PRIMARY KEY, next_at TEXT NOT NULL
+        )""")
         db.execute("""
             CREATE TABLE IF NOT EXISTS project_memberships (
                 project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -359,6 +398,16 @@ def initialize_sqlite():
 if DATABASE_URL is None:
     initialize_sqlite()
     with closing(connect_db()) as db, db:
+        for table in ("calendar_events", "meetings", "projects"):
+            if "deleted_at" not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN deleted_at TEXT")
+        if "vote_deadline" not in {row[1] for row in db.execute("PRAGMA table_info(meetings)")}:
+            db.execute("ALTER TABLE meetings ADD COLUMN vote_deadline TEXT")
+        db.execute("""CREATE TABLE IF NOT EXISTS personal_calendar_items (
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL CHECK(kind IN ('todo','schedule')), title TEXT NOT NULL,
+ event_date TEXT NOT NULL, event_time TEXT, completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1)), deleted_at TEXT
+)""")
         db.execute("""CREATE TABLE IF NOT EXISTS operation_receipts (
     user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     route TEXT NOT NULL,
@@ -804,7 +853,7 @@ PAGE = """
                             {% if slot.missing_names %}
                                 <p>還有人未回覆，這個時段暫不可定案。</p>
                             {% else %}
-                                {% if current_member_id == meeting.organizer_id %}
+                                {% if current_member_id == meeting.organizer_id or (is_project_owner and meeting.organizer_removed) %}
                                 <form method="post"
                                       action="{{ url_for('finalize_meeting',
                                                          meeting_id=meeting.id) }}">
@@ -911,7 +960,7 @@ PAGE = """
     let updatePending = false;
 
     const hasActiveTaskForm = () =>
-        taskList.querySelector("form")?.contains(document.activeElement);
+        (taskList.contains(document.activeElement) || taskList.querySelector("details[open]"));
 
     const pollTasks = async () => {
         if (requestInFlight || document.hidden) {
@@ -1006,6 +1055,30 @@ TASK_LIST_TEMPLATE = """
                 '已完成': 'done'
             }[task.status] }}">狀態：{{ task.status }}</span>
 
+            <div class="task-progress-summary">
+                <p>工作進度：{{ task.progress_percent }}% ｜ {{ task.work_state }}</p>
+                <progress max="100" value="{{ task.progress_percent }}" style="width:100%"></progress>
+                {% if task.progress_updated_at %}<p>更新：{{ task.progress_updated_at }}</p>{% endif %}
+                {% if task.progress_done %}<p>已完成：{{ task.progress_done }}</p>{% endif %}
+                {% if task.progress_next %}<p>下一步：{{ task.progress_next }}</p>{% endif %}
+                {% if task.progress_note %}<p>備註／阻礙：{{ task.progress_note }}</p>{% endif %}
+            </div>
+            {% if current_member_id == task.owner_id and task.status == '進行中' %}
+            <details class="progress-editor"><summary>更新工作進度</summary>
+                <form method="post" class="task-action-form" action="{{ url_for('update_task_progress', task_id=task.id) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <label>進度（%）<input type="number" name="progress_percent" min="0" max="100" required value="{{ task.progress_percent }}"></label>
+                    <label>工作狀態<select name="work_state">{% for state in ['正常進行','等待中','遇到阻礙'] %}<option {% if task.work_state == state %}selected{% endif %}>{{ state }}</option>{% endfor %}</select></label>
+                    <label>已完成事項<textarea name="progress_done" maxlength="1000">{{ task.progress_done }}</textarea></label>
+                    <label>下一步<textarea name="progress_next" maxlength="1000">{{ task.progress_next }}</textarea></label>
+                    <label>備註／阻礙<textarea name="progress_note" maxlength="1000">{{ task.progress_note }}</textarea></label>
+                    <button type="submit">儲存進度</button>
+                </form>
+            </details>
+            {% endif %}
+            {% if task.history %}<details class="progress-history"><summary>進度歷史（{{ task.history|length }}）</summary>
+                {% for entry in task.history %}<p>{{ entry.created_at }} ｜ {{ entry.author }} ｜ {{ entry.progress_percent }}% ｜ {{ entry.work_state }}<br>已完成：{{ entry.progress_done }}<br>下一步：{{ entry.progress_next }}<br>備註：{{ entry.progress_note }}</p>{% endfor %}
+            </details>{% endif %}
             {% if task.status == '待認領' and not task.owner_id %}
                 <form method="post" class="task-action-form"
                       action="{{ url_for('claim_task', task_id=task.id) }}">
@@ -1523,7 +1596,7 @@ PROJECT_LAYOUT = """
         let requestInFlight = false;
         let updatePending = false;
         const hasActiveTaskForm = () =>
-            taskList.querySelector("form")?.contains(document.activeElement);
+            (taskList.contains(document.activeElement) || taskList.querySelector("details[open]"));
 
         const pollTasks = async () => {
             if (requestInFlight || document.hidden) return;
@@ -1582,6 +1655,7 @@ PROJECT_LAYOUT = """
 """
 
 OVERVIEW_PAGE = """
+{% if is_project_owner %}<details><summary>專案管理</summary><form method="post" action="{{ url_for('project_trash_action',project_id=project_id,action='delete') }}" onsubmit="return confirm('確定將整個專案移至垃圾桶？所有組員將暫時無法存取。')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit">刪除專案</button></form></details>{% endif %}
 <section>
     <h2>專案概覽</h2>
     <p>共 {{ members|length }} 位成員</p>
@@ -1595,7 +1669,17 @@ OVERVIEW_PAGE = """
 </section>
 
 <section class="page-section">
-    <h2>專案成員</h2>
+    <h2>團隊管理（專案成員）</h2>
+    {% if is_project_owner %}
+    <details><summary>＋ 新增組員</summary>
+    <form method="post" action="{{ url_for('manage_member', project_id=project_id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label>姓名<input name="name" maxlength="80" required></label>
+      <label>組別<input name="group" maxlength="80"></label>
+      <label>技能<input name="skills" maxlength="500"></label>
+      <button type="submit">新增組員</button>
+    </form></details>
+    {% endif %}
     <ul>
         {% for member in members %}
             <li>
@@ -1603,9 +1687,39 @@ OVERVIEW_PAGE = """
                 {% if member.skills %}｜擅長：{{ member.skills }}{% endif %}
                 {% if member.username %}｜帳號：{{ member.username }}{% endif %}
                 {% if is_project_owner and not member.username %}｜尚未加入{% endif %}
+                {% if is_project_owner %}
+                <details><summary>編輯組員</summary>
+                <form method="post" action="{{ url_for('manage_member', project_id=project_id, member_id=member.id) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <label>姓名<input name="name" value="{{ member.name }}" maxlength="80" required></label>
+                  <label>組別<input name="group" value="{{ member.group }}" maxlength="80"></label>
+                  <label>技能<input name="skills" value="{{ member.skills }}" maxlength="500"></label>
+                  <button>儲存</button>
+                </form></details>
+                {% if member.id != current_member_id %}
+                <form method="post" action="{{ url_for('remove_member', project_id=project_id, member_id=member.id) }}" onsubmit="return confirm('確定移除組員？未完成任務將釋出或退回重新交件。')">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button>移除組員</button>
+                </form>
+                {% endif %}{% endif %}
             </li>
         {% endfor %}
     </ul>
+{% if is_project_owner and assignable_tasks %}
+    <details><summary>分配待認領任務</summary>
+    <form method="post" action="{{ url_for('assign_member_task', project_id=project_id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label>任務<select name="task_id" required>{% for task in assignable_tasks %}<option value="{{ task.id }}">{{ task.title }}</option>{% endfor %}</select></label>
+      <label>負責人<select name="member_id" required>{% for member in active_members %}<option value="{{ member.id }}">{{ member.name }}</option>{% endfor %}</select></label>
+      <button>指派任務</button>
+    </form></details>{% endif %}
+    {% if is_project_owner and removed_members %}
+    <details><summary>最近移除的組員（72小時內可復原）</summary>
+    {% for member in removed_members %}
+    <form method="post" action="{{ url_for('restore_member', project_id=project_id, member_id=member.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <span>{{ member.name }}</span><button>復原組員</button>
+    </form>{% endfor %}</details>{% endif %}
 </section>
 
 {% if is_project_owner and unlinked_members %}
@@ -1663,6 +1777,8 @@ TASKS_PAGE = """
         <p><label>交件期限
             <input type="date" name="due_date" required>
         </label></p>
+        <p><label>截止時間（選填，未填為全天）<input type="time" name="due_time"></label></p>
+        <input type="hidden" name="check_deadline" value="1"><label><input type="checkbox" name="confirm_past" value="1"> 若截止時間已過，仍確認發布</label>
         <button type="submit">發布任務</button>
     </form>
 
@@ -1681,6 +1797,7 @@ MEETINGS_PAGE = """
         <p><label>會議名稱
             <input name="meeting_title" required maxlength="100">
         </label></p>
+        <p><label>投票截止時間（選填）<input type="datetime-local" name="vote_deadline"></label></p>
         <p>發起人：{{ current_member_name }}（目前登入帳號）</p>
         <fieldset>
             <legend>參加組員（至少選一位）</legend>
@@ -1713,9 +1830,10 @@ MEETINGS_PAGE = """
 <section class="page-section">
     <h2>等待回覆的會議</h2>
     {% for meeting in open_meetings %}
-        <section class="meeting-card">
+        <section class="meeting-card" id="meeting-{{ meeting.id }}">
             <h3>{{ meeting.title }}</h3>
-            <p>發起人：{{ meeting.organizer_name }}</p>
+            {% if is_project_owner or current_member_id == meeting.organizer_id %}<form method="post" action="{{ url_for('meeting_trash_action',meeting_id=meeting.id,action='delete') }}" onsubmit="return confirm('確定刪除此會議？72小時內可復原。')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit">刪除會議</button></form>{% endif %}
+            <p>發起人：{{ meeting.organizer_name }}</p>{% if meeting.vote_deadline %}<p>投票截止：{{ meeting.vote_deadline|replace("T", " ") }}{% if meeting.vote_closed %}（已截止）{% endif %}</p>{% endif %}
             <p>參加者：{{ meeting.participant_names|join('、') }}</p>
             {% for slot in meeting.slots %}
                 <article>
@@ -1735,7 +1853,7 @@ MEETINGS_PAGE = """
                     {% if slot.unavailable_names %}
                         <p>無法出席：{{ slot.unavailable_names|join('、') }}</p>
                     {% endif %}
-                    {% if current_member_id in meeting.participant_ids %}
+                    {% if current_member_id in meeting.participant_ids and not meeting.vote_closed %}
                     <form method="post"
                           action="{{ url_for('respond_to_meeting_slot',
                                              meeting_id=meeting.id,
@@ -1756,7 +1874,7 @@ MEETINGS_PAGE = """
                     {% endif %}
                     {% if slot.missing_names %}
                         <p>還有人未回覆，這個時段暫不可定案。</p>
-                    {% elif current_member_id == meeting.organizer_id %}
+                    {% elif current_member_id == meeting.organizer_id or (is_project_owner and meeting.organizer_removed) %}
                     <form method="post"
                           action="{{ url_for('finalize_meeting',
                                              meeting_id=meeting.id) }}">
@@ -1776,8 +1894,9 @@ MEETINGS_PAGE = """
     <h2>已定案會議</h2>
     {% if finalized_meetings %}
         {% for meeting in finalized_meetings %}
-            <section class="meeting-card">
+            <section class="meeting-card" id="meeting-{{ meeting.id }}">
                 <h3>{{ meeting.title }}</h3>
+            {% if is_project_owner or current_member_id == meeting.organizer_id %}<form method="post" action="{{ url_for('meeting_trash_action',meeting_id=meeting.id,action='delete') }}" onsubmit="return confirm('確定刪除此會議？72小時內可復原。')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit">刪除會議</button></form>{% endif %}
                 <p>時間：{{ meeting.final_slot.starts_display }}
                    至 {{ meeting.final_slot.ends_display }}</p>
                 <p>參加者：{{ meeting.participant_names|join('、') }}</p>
@@ -2011,7 +2130,7 @@ AUTH_PAGE = """
 </head>
 <body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-primary-hover: {{ theme.primary_hover }}; --color-accent: {{ theme.accent }}; --color-focus: {{ theme.focus }}; --color-button-text: {{ theme.button_text }};">
     <main class="auth-shell">
-<header class="relay-nav"><a href="{{ url_for('home') }}"><strong>小組接力</strong></a><nav aria-label="帳號"><a href="{{ url_for('login') }}">登入</a><a class="relay-cta" href="{{ url_for('register') }}">註冊</a></nav></header>
+<header class="relay-nav"><a href="{{ url_for('home') }}"><strong>小組接力</strong></a><nav aria-label="帳號"><a href="{{ url_for('home') }}" aria-current="page">⌂ 首頁</a><a href="{{ url_for('login') }}">登入</a><a class="relay-cta" href="{{ url_for('register') }}">註冊</a></nav></header>
         <div class="auth-layout">
             <section class="auth-card">
                 <h2>{{ title }}</h2>
@@ -2072,6 +2191,7 @@ AUTH_PAGE = """
                 {% if mode == 'register' %}
                     <p class="auth-switch">已有帳號？<a href="{{ url_for('login') }}">登入</a></p>
                 {% else %}
+                    <p class="auth-switch"><a href="{{ url_for('recover_account', kind='username') }}">忘記帳號</a> · <a href="{{ url_for('recover_account', kind='password') }}">忘記密碼</a></p>
                     <p class="auth-switch">還沒有帳號？<a href="{{ url_for('register') }}">註冊</a></p>
                 {% endif %}
             </section>
@@ -2457,6 +2577,11 @@ ACCOUNT_PAGE = """
                 <a class="button-link" href="{{ url_for('my_projects') }}">查看完整專案列表</a>
             </div>
         </form>
+        <p><a href="{{ url_for('bind_email') }}">電子郵件綁定與驗證</a></p>
+        <form class="relay-account-logout" method="post" action="{{ url_for('logout') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit">登出</button>
+        </form>
     </main>
     <script>
     (() => {
@@ -2789,6 +2914,10 @@ DASHBOARD_PAGE = """
         </div>
     </header>
 
+    <div class="relay-extras">
+    <section class="dashboard-card relay-extra" id="my-meetings"><h2>我的會議</h2>
+    {% for group in meeting_groups %}<h3>{{ group.label }}（{{ group["items"]|length }}）</h3><ul>{% for item in group["items"] %}<li><a href="{{ item.link }}">{{ item.title }}</a><span class="dashboard-meta">{{ item.project }} <span data-relay-countdown="{{ item.countdown_target or '' }}" data-ended="{{ 1 if item.countdown_ended else 0 }}" data-prefix="{{ item.countdown_prefix|default('') }}">{{ item.countdown }}</span></span></li>{% endfor %}</ul>{% endfor %}</section>
+    <section class="dashboard-card relay-extra"><h2>私人待辦與行程</h2><ul>{% for item in private_items %}<li><a href="{{ item.link }}">{{ item.title }}</a><span class="dashboard-meta">{{ item.event_date }} {{ item.event_time or '全天' }}｜<span data-relay-countdown="{{ item.countdown_target or '' }}" data-ended="{{ 1 if item.countdown_ended else 0 }}" data-prefix="{{ item.countdown_prefix|default('') }}">{{ item.countdown }}</span></span></li>{% else %}<li>目前沒有未完成待辦或近期行程。</li>{% endfor %}</ul><a href="{{ url_for('personal_calendar') }}">查看個人行事曆</a></section></div>
     {% if not projects %}
         <section class="dashboard-card empty-state" data-dashboard-card="empty">
             <h2>開始建立你的第一個專案</h2>
@@ -2797,7 +2926,7 @@ DASHBOARD_PAGE = """
         </section>
     {% else %}
         <main class="dashboard-grid">
-            <section class="dashboard-card" data-dashboard-card="projects">
+            <section class="dashboard-card relay-click-card" data-dashboard-card="projects">
                 <h2>我的專案</h2>
                 <p class="dashboard-count">{{ projects|length }}</p>
                 <p>目前可存取的專案</p>
@@ -2825,7 +2954,7 @@ DASHBOARD_PAGE = """
                 {% endif %}
             </section>
 
-            <section class="dashboard-card" data-dashboard-card="tasks">
+            <section class="dashboard-card" data-dashboard-card="tasks" id="my-tasks">
                 <h2>我的任務</h2>
                 <div class="task-section">
                     <h3>我負責</h3>
@@ -2839,7 +2968,7 @@ DASHBOARD_PAGE = """
                                         {{ task.title }}
                                     </a>
                                     <span class="dashboard-meta">
-                                        {{ task.project_name }}｜{{ task.due_label }}
+                                        {{ task.project_name }}｜{{ task.due_label }}｜<span data-relay-countdown="{{ task.countdown_target }}">{{ task.countdown }}</span>
                                     </span>
                                 </li>
                             {% endfor %}
@@ -2860,7 +2989,7 @@ DASHBOARD_PAGE = """
                                         {{ task.title }}
                                     </a>
                                     <span class="dashboard-meta">
-                                        {{ task.project_name }}｜{{ task.due_label }}
+                                        {{ task.project_name }}｜{{ task.due_label }}｜<span data-relay-countdown="{{ task.countdown_target }}">{{ task.countdown }}</span>
                                     </span>
                                 </li>
                             {% endfor %}
@@ -3404,7 +3533,7 @@ CALENDAR_PAGE = """
                                                         month=month_value,
                                                         day=calendar_date.isoformat(),
                                                         member_id=member_filter) }}">
-                                        ＋{{ day_items|length }} 項
+                                        {% for kind in ["task", "schedule", "meeting"] %}{% if day_items|selectattr("kind", "equalto", kind)|list %}<span class="relay-dot" data-kind="{{ kind }}"></span>{% endif %}{% endfor %}
                                     </a>
                                 {% endif %}
                             {% endif %}
@@ -3427,7 +3556,7 @@ CALENDAR_PAGE = """
                             data-calendar-item-kind="{{ item.kind }}"
                             data-calendar-item-id="{{ item.id }}"
                             tabindex="-1">
-                            {{ show_item(item) }}
+                            {% if item.kind == "task" %}<a href="{{ url_for('project_tasks_page', project_id=project_id, task_id=item.id) }}">{{ show_item(item) }}</a>{% else %}{{ show_item(item) }}{% endif %}
                             <div class="calendar-item-actions">
                                 {% if item.kind == 'schedule' %}
                                     {% if is_project_owner or item.created_by == current_member_id %}
@@ -3643,11 +3772,11 @@ def load_meeting_views(db, project_id):
     meeting_rows = db.execute(
         """
         SELECT meetings.id, meetings.title, meetings.organizer_id,
-               meetings.status, meetings.finalized_slot_id,
-               members.name AS organizer_name
+               meetings.status, meetings.finalized_slot_id, meetings.vote_deadline,
+               members.name AS organizer_name, members.removed_at AS organizer_removed_at
         FROM meetings
         JOIN members ON members.id = meetings.organizer_id
-        WHERE meetings.project_id = ?
+        WHERE meetings.project_id = ? AND meetings.deleted_at IS NULL
         ORDER BY meetings.id DESC
         """,
         (project_id,),
@@ -3661,10 +3790,10 @@ def load_meeting_views(db, project_id):
             SELECT members.id, members.name
             FROM meeting_participants
             JOIN members ON members.id = meeting_participants.member_id
-            WHERE meeting_participants.meeting_id = ?
+            WHERE meeting_participants.meeting_id = ? AND (members.removed_at IS NULL OR ? = '已定案')
             ORDER BY members.id
             """,
-            (meeting["id"],),
+            (meeting["id"], meeting["status"]),
         ).fetchall()
         slots = db.execute(
             """
@@ -3685,7 +3814,7 @@ def load_meeting_views(db, project_id):
                 """,
                 (slot["id"],),
             ).fetchall()
-            answers = {row["member_id"]: row["answer"] for row in response_rows}
+            answers = {row["member_id"]: row["answer"] for row in response_rows if row["member_id"] in {p["id"] for p in participants}}
             response_details = [
                 {
                     "name": participant["name"],
@@ -3743,6 +3872,9 @@ def load_meeting_views(db, project_id):
             "title": meeting["title"],
             "organizer_id": meeting["organizer_id"],
             "organizer_name": meeting["organizer_name"],
+            "organizer_removed": bool(meeting["organizer_removed_at"]),
+            "vote_deadline": meeting["vote_deadline"],
+            "vote_closed": bool(meeting["vote_deadline"] and datetime.fromisoformat(meeting["vote_deadline"]) <= datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)),
             "participants": [
                 {"id": participant["id"], "name": participant["name"]}
                 for participant in participants
@@ -3780,7 +3912,7 @@ def resolve_task_member_filter(db, project_id, member_id_value):
         abort(400, description="請選擇有效的組員。")
 
     member = db.execute(
-        "SELECT id FROM members WHERE id = ? AND project_id = ?",
+        "SELECT id FROM members WHERE id = ? AND project_id = ? AND removed_at IS NULL",
         (member_id, project_id),
     ).fetchone()
     if member is None:
@@ -3805,7 +3937,7 @@ def load_project_tasks(db, project_id, selected_member_id):
         SELECT tasks.id, tasks.title, tasks.due_date, tasks.due_time,
                tasks.status,
                tasks.owner_id, tasks.reviewer_id, tasks.submission_url,
-               tasks.return_reason,
+               tasks.return_reason, tasks.progress_percent, tasks.work_state, tasks.progress_done, tasks.progress_next, tasks.progress_note, tasks.progress_updated_at,
                members.name AS owner_name, reviewers.name AS reviewer_name
         FROM tasks
         LEFT JOIN members ON members.id = tasks.owner_id
@@ -3821,7 +3953,13 @@ def load_project_tasks(db, project_id, selected_member_id):
         """
         task_params.append(selected_member_id)
     task_query += " ORDER BY tasks.due_date, tasks.id"
-    tasks = db.execute(task_query, task_params).fetchall()
+    tasks = [dict(row) for row in db.execute(task_query, task_params).fetchall()]
+    history = db.execute("""SELECT h.*, members.name AS author FROM task_progress_history h JOIN tasks ON tasks.id=h.task_id JOIN members ON members.id=h.member_id WHERE tasks.project_id=? ORDER BY h.id DESC""", (project_id,)).fetchall()
+    by_task = {}
+    for entry in history:
+        by_task.setdefault(entry["task_id"], []).append(entry)
+    for task in tasks:
+        task["history"] = by_task.get(task["id"], [])
     return task_counts, tasks
 
 
@@ -3852,7 +3990,7 @@ def load_project_context(db, project_id):
             ON project_memberships.project_id = members.project_id
             AND project_memberships.member_id = members.id
         LEFT JOIN users ON users.id = project_memberships.user_id
-        WHERE members.project_id = ?
+        WHERE members.project_id = ? AND members.removed_at IS NULL
         ORDER BY members.id
         """,
         (project_id,),
@@ -3884,6 +4022,8 @@ def load_project_context(db, project_id):
         "current_member_name": membership["member_name"],
         "is_project_owner": membership["role"] == "owner",
         "members": members,
+        "assignable_tasks": db.execute("SELECT id,title FROM tasks WHERE project_id=? AND owner_id IS NULL AND status='待認領' ORDER BY id", (project_id,)).fetchall(),
+        "removed_members": db.execute("SELECT id, name, removed_at FROM members WHERE project_id = ? AND removed_at > ? ORDER BY removed_at DESC", (project_id, (datetime.now(timezone.utc)-timedelta(hours=72)).isoformat())).fetchall(),
         "active_members": active_members,
         "unlinked_members": [
             member for member in members if member["username"] is None
@@ -3907,7 +4047,7 @@ def render_project_page(context, active_page, page_title, content_template, **va
 
 HOME_PAGE = """
 <!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小組接力</title><style>
-*{box-sizing:border-box}body{margin:0;background:#fafafa;color:#262626;font:16px/1.6 system-ui,sans-serif}main{max-width:1040px;margin:auto;padding:20px}h1{font-size:clamp(32px,5vw,54px);line-height:1.2;margin:12px 0}p{color:#626262}.hero{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:center;padding:48px 0}.sample{background:white;border:1px solid #ddd;border-radius:12px;padding:24px}.sample p{border-top:1px solid #eee;padding-top:10px}.progress{height:6px;background:#eee;border-radius:6px;overflow:hidden}.progress span{display:block;width:75%;height:100%;background:#525252}.features{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;border-top:1px solid #ddd;padding:24px 0}.features p{font-size:14px}@media(max-width:650px){.hero{grid-template-columns:1fr;gap:24px;padding:24px 0}.features{grid-template-columns:1fr 1fr}}
+*{box-sizing:border-box}body{margin:0;background:#fafafa;color:#262626;font:16px/1.6 system-ui,sans-serif}main{max-width:1040px;margin:auto;padding:20px}h1{font-size:clamp(32px,5vw,54px);line-height:1.2;margin:12px 0}p{color:#626262}.hero{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:start;padding:12px 0}.sample{background:white;border:1px solid #ddd;border-radius:12px;padding:24px}.sample p{border-top:1px solid #eee;padding-top:10px}.progress{height:6px;background:#eee;border-radius:6px;overflow:hidden}.progress span{display:block;width:75%;height:100%;background:#525252}.features{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;border-top:1px solid #ddd;padding:24px 0}.features p{font-size:14px}@media(max-width:650px){.hero{grid-template-columns:1fr;gap:24px;padding:8px 0}.features{grid-template-columns:1fr 1fr}}
 </style></head><body><main><header class="relay-nav"><a href="{{ url_for('home') }}"><strong>小組接力</strong></a><nav aria-label="帳號"><a href="{{ url_for('login') }}">登入</a><a class="relay-cta" href="{{ url_for('register') }}">註冊</a></nav></header><section class="hero"><div><h1>讓合作更簡單。</h1><p>分配任務、掌握進度、安排時間。讓團隊的每一步都有方向。</p><a class="relay-cta" href="{{ url_for('register') }}">開始使用 →</a></div><div class="sample"><small>工作空間預覽 · 示範資料</small><h2>期末專案</h2><p>團隊進度 75%</p><div class="progress"><span></span></div><p>✓ 資料整理 · 已完成</p><p>○ 簡報製作 · 進行中</p><p>小組討論 · 明天 14:00</p></div></section><section class="features"><div><strong>任務分工</strong><p>清楚掌握每個人的工作。</p></div><div><strong>進度追蹤</strong><p>了解團隊目前的進度。</p></div><div><strong>整合行事曆</strong><p>集中管理重要日期。</p></div><div><strong>共同約時間</strong><p>找到適合大家的時段。</p></div></section></main></body></html>
 """
 
@@ -3929,7 +4069,7 @@ def pending_invitation():
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     with closing(connect_db()) as db:
         return db.execute("""SELECT projects.name AS project_name, members.name AS member_name
-            FROM project_invitations JOIN projects ON projects.id = project_invitations.project_id
+            FROM project_invitations JOIN projects ON projects.id = project_invitations.project_id AND projects.deleted_at IS NULL
             JOIN members ON members.id = project_invitations.member_id AND members.project_id = projects.id
             WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?""",
             (hash_invitation_token(match.group(1)), now)).fetchone()
@@ -3980,6 +4120,7 @@ def register():
                 next_url = session.get("_next", "")
                 session.clear()
                 session["user_id"] = user_id
+                session["session_version"] = 0
                 session.permanent = True
                 return redirect_after_login(next_url)
 
@@ -4012,7 +4153,7 @@ def login():
         username_value = username
         with closing(connect_db()) as db, db:
             user = db.execute(
-                "SELECT id, password_hash, theme FROM users WHERE username = ?",
+                "SELECT id, password_hash, theme, session_version FROM users WHERE username = ?",
                 (username,),
             ).fetchone()
         if user is None or not check_password_hash(user[1], password):
@@ -4021,6 +4162,7 @@ def login():
             next_url = session.get("_next", "")
             session.clear()
             session["user_id"] = user[0]
+            session["session_version"] = user[3]
             session.permanent = True
             return redirect_after_login(next_url)
 
@@ -4037,6 +4179,141 @@ def login():
         form_error=form_error,
         selected_theme=DEFAULT_THEME,
     ), 400 if field_errors or form_error else 200
+
+
+RECOVERY_PAGE = """<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>{{ title }}｜小組接力</title><style>body{font:16px system-ui;background:{{theme.bg}};color:{{theme.text}};margin:0;padding:24px}main{max-width:440px;margin:40px auto;background:{{theme.surface}};padding:24px;border:1px solid {{theme.border}};border-radius:12px}label,input,button{display:block;width:100%;box-sizing:border-box;margin:12px 0}input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid {{theme.border}}}button{background:{{theme.primary}};color:{{theme.button_text}}}a{color:{{theme.text}}}</style></head><body><main><a href="{{url_for('account_settings') if signed_in else url_for('login')}}">返回</a><h1>{{title}}</h1>{% if message %}<p role="status">{{message}}</p>{% endif %}{% if show_form %}<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">{% if email_field %}<label>電子郵件<input type="email" name="email" required maxlength="254"></label>{% endif %}{% if current_password %}<label>目前密碼<input type="password" name="current_password" required autocomplete="current-password"></label>{% endif %}{% if new_password %}<label>新密碼（12–128字元）<input type="password" name="password" required minlength="12" maxlength="128" autocomplete="new-password"></label>{% endif %}<button>確認</button></form>{% endif %}</main></body></html>"""
+
+
+def recovery_page(title, message='', show_form=True, **fields):
+    response = app.make_response(render_template_string(RECOVERY_PAGE, title=title, message=message, show_form=show_form, signed_in=bool(session.get('user_id')), theme=theme_context(DEFAULT_THEME), **fields))
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    return response
+
+
+def recovery_email():
+    email = request.form.get('email', '').strip().casefold()
+    if len(email)>254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        abort(400)
+    return email
+
+
+def recovery_now():
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def recovery_limit(db, scope):
+    now = recovery_now()
+    later = (datetime.now(timezone.utc)+timedelta(minutes=2)).isoformat(timespec='seconds')
+    return db.execute("INSERT INTO recovery_limits(scope,next_at) VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET next_at=excluded.next_at WHERE recovery_limits.next_at <= ?", (hashlib.sha256(scope.encode()).hexdigest(),later,now)).rowcount == 1
+
+
+def recovery_link(endpoint, token):
+    origin = os.environ.get('PUBLIC_BASE_URL','').rstrip('/')
+    parts = urlsplit(origin)
+    if parts.scheme != 'https' or not parts.netloc or parts.path or parts.query or parts.fragment or parts.username:
+        raise RuntimeError('請設定 PUBLIC_BASE_URL 為 HTTPS 根網址')
+    return origin + url_for(endpoint, token=token)
+
+
+def send_recovery_mail(email, subject, body):
+    key = os.environ.get('RESEND_API_KEY')
+    sender = os.environ.get('RECOVERY_FROM_EMAIL')
+    if not key or not sender:
+        raise RuntimeError('郵件服務尚未設定')
+    payload = json.dumps({'from':sender,'to':[email],'subject':subject,'text':body}).encode()
+    req = urllib.request.Request('https://api.resend.com/emails', data=payload, headers={'Authorization':'Bearer '+key,'Content-Type':'application/json','User-Agent':'GroupRelay/1.0'}, method='POST')
+    with urllib.request.urlopen(req, timeout=10) as response:
+        if response.status not in (200,201):
+            raise RuntimeError('郵件寄送失敗')
+
+
+def issue_recovery_token(db, user_id, purpose, email):
+    token = secrets.token_urlsafe(32)
+    db.execute('DELETE FROM recovery_tokens WHERE user_id=? AND purpose=?',(user_id,purpose))
+    db.execute('INSERT INTO recovery_tokens(token_hash,user_id,purpose,email,expires_at,created_at) VALUES (?,?,?,?,?,?)',(hashlib.sha256(token.encode()).hexdigest(),user_id,purpose,email,(datetime.now(timezone.utc)+timedelta(minutes=30)).isoformat(timespec='seconds'),recovery_now()))
+    return token
+
+
+@app.route('/account/email', methods=['GET','POST'])
+@login_required
+def bind_email():
+    uid=session['user_id']
+    message=''
+    with closing(connect_db()) as db, db:
+        user=db.execute('SELECT verified_email,password_hash FROM users WHERE id=?',(uid,)).fetchone()
+        if not user: abort(404)
+        message='目前已驗證：'+user[0] if user[0] else '尚未綁定電子郵件。'
+        if request.method=='POST':
+            email=recovery_email()
+            if not check_password_hash(user[1],request.form.get('current_password','')):
+                return recovery_page('電子郵件綁定','目前密碼不正確。',email_field=True,current_password=True)
+            if not recovery_limit(db,'bind:'+str(uid)) or not recovery_limit(db,'email:'+email):
+                return recovery_page('電子郵件綁定','請稍後再試。',email_field=True,current_password=True)
+            token=issue_recovery_token(db,uid,'verify',email)
+    if request.method=='POST':
+        try:
+            send_recovery_mail(email,'小組接力：驗證信箱',recovery_link('verify_recovery_email',token))
+            message='已寄出驗證連結，30分鐘內有效。'
+        except (RuntimeError,OSError):
+            message='目前無法寄送驗證信，請稍後再試。'
+    return recovery_page('電子郵件綁定',message,email_field=True,current_password=True)
+
+
+@app.route('/recover/<kind>',methods=['GET','POST'])
+def recover_account(kind):
+    if kind not in ('username','password'): abort(404)
+    title='忘記帳號' if kind=='username' else '忘記密碼'
+    if request.method=='GET': return recovery_page(title,email_field=True)
+    email=recovery_email()
+    user=None
+    with closing(connect_db()) as db, db:
+        if recovery_limit(db,'ip:'+str(request.remote_addr)) and recovery_limit(db,'email:'+email):
+            user=db.execute('SELECT id,username FROM users WHERE verified_email=?',(email,)).fetchone()
+            if user and kind=='password': token=issue_recovery_token(db,user[0],'reset',email)
+    if user:
+        try:
+            body='你的帳號：'+user[1] if kind=='username' else recovery_link('reset_recovery_password',token)
+            send_recovery_mail(email,'小組接力：'+title,body)
+        except (RuntimeError,OSError): pass
+    return recovery_page(title,'若信箱已驗證且寄送服務正常，將收到通知。',show_form=False)
+
+
+def consume_recovery(token,purpose):
+    digest=hashlib.sha256(token.encode()).hexdigest()
+    if request.method=='GET':
+        return recovery_page('驗證電子郵件' if purpose=='verify' else '重設密碼',new_password=purpose=='reset')
+    password=request.form.get('password','')
+    if purpose=='reset' and not 12<=len(password)<=128:
+        return recovery_page('重設密碼','密碼長度不符。',new_password=True)
+    try:
+        with closing(connect_db()) as db, db:
+            row=db.execute('DELETE FROM recovery_tokens WHERE token_hash=? AND purpose=? AND expires_at>? RETURNING user_id,email',(digest,purpose,recovery_now())).fetchone()
+            if not row: return recovery_page('連結失效','請重新申請。',show_form=False)
+            uid,email=row[0],row[1]
+            if purpose=='verify':
+                if session.get('user_id')!=uid: raise ValueError('請先登入原帳號再驗證。')
+                db.execute('UPDATE users SET verified_email=? WHERE id=?',(email,uid))
+            else:
+                changed=db.execute('UPDATE users SET password_hash=?, session_version=session_version+1 WHERE id=? AND verified_email=?',(generate_password_hash(password),uid,email)).rowcount
+                if not changed: raise ValueError('信箱已變更，請重新申請。')
+            db.execute('DELETE FROM recovery_tokens WHERE user_id=?',(uid,))
+    except IntegrityError:
+        return recovery_page('驗證失敗','無法綁定此信箱。',show_form=False)
+    except ValueError as exc:
+        return recovery_page('操作未完成',str(exc),show_form=False)
+    if purpose=='reset': session.clear()
+    return recovery_page('操作成功','電子郵件已驗證。' if purpose=='verify' else '密碼已更新，請重新登入。',show_form=False)
+
+
+@app.route('/account/email/verify/<token>',methods=['GET','POST'])
+def verify_recovery_email(token):
+    return consume_recovery(token,'verify')
+
+
+@app.route('/recover/reset/<token>',methods=['GET','POST'])
+def reset_recovery_password(token):
+    return consume_recovery(token,'reset')
 
 
 @app.post("/logout")
@@ -4063,7 +4340,7 @@ def load_personal_dashboard(db, user_id):
         SELECT projects.id, projects.name, members.name AS member_name,
                project_memberships.role
         FROM project_memberships
-        JOIN projects ON projects.id = project_memberships.project_id
+        JOIN projects ON projects.id = project_memberships.project_id AND projects.deleted_at IS NULL
         JOIN members ON members.id = project_memberships.member_id
         WHERE project_memberships.user_id = ?
         ORDER BY projects.id DESC
@@ -4111,7 +4388,7 @@ def load_personal_dashboard(db, user_id):
                project_memberships.member_id, projects.id AS project_id,
                projects.name AS project_name
         FROM project_memberships
-        JOIN projects ON projects.id = project_memberships.project_id
+        JOIN projects ON projects.id = project_memberships.project_id AND projects.deleted_at IS NULL
         JOIN tasks ON tasks.project_id = project_memberships.project_id
         WHERE project_memberships.user_id = ?
             AND tasks.status != '已取消'
@@ -4136,6 +4413,8 @@ def load_personal_dashboard(db, user_id):
                 f"{format_dashboard_date(task['due_date'])}"
                 f"{' ' + task['due_time'] if task['due_time'] else ' 整日'}"
             ),
+            "countdown": relay_countdown(task["due_date"]+"T"+(task["due_time"] or "23:59:59")),
+            "countdown_target": task["due_date"]+"T"+(task["due_time"] or "23:59:59")+"+08:00",
             "sort_key": (
                 task["due_date"],
                 task["due_time"] or "",
@@ -4158,7 +4437,7 @@ def load_personal_dashboard(db, user_id):
         SELECT tasks.id, tasks.title, tasks.due_date, tasks.due_time,
                projects.id AS project_id, projects.name AS project_name
         FROM project_memberships
-        JOIN projects ON projects.id = project_memberships.project_id
+        JOIN projects ON projects.id = project_memberships.project_id AND projects.deleted_at IS NULL
         JOIN tasks ON tasks.project_id = project_memberships.project_id
         WHERE project_memberships.user_id = ?
             AND tasks.status != '已取消'
@@ -4189,13 +4468,13 @@ def load_personal_dashboard(db, user_id):
         SELECT meetings.id, meetings.title, meeting_slots.starts_at,
                projects.id AS project_id, projects.name AS project_name
         FROM project_memberships
-        JOIN projects ON projects.id = project_memberships.project_id
+        JOIN projects ON projects.id = project_memberships.project_id AND projects.deleted_at IS NULL
         JOIN meetings ON meetings.project_id = project_memberships.project_id
         JOIN meeting_slots
             ON meeting_slots.id = meetings.finalized_slot_id
             AND meeting_slots.meeting_id = meetings.id
         WHERE project_memberships.user_id = ?
-            AND meetings.status = '已定案'
+            AND meetings.status = '已定案' AND meetings.deleted_at IS NULL
             AND meeting_slots.starts_at >= ?
             AND meeting_slots.starts_at < ?
         """,
@@ -4228,12 +4507,15 @@ def load_personal_dashboard(db, user_id):
         })
 
     upcoming_items.sort(key=lambda item: item["sort_key"])
+    meeting_groups, private_items = load_dashboard_extras(db,user_id)
+
     return {
         "projects": projects,
         "progress_project": progress_project,
         "owned_tasks": owned_tasks,
         "review_tasks": review_tasks,
         "upcoming_items": upcoming_items,
+        "meeting_groups": meeting_groups, "private_items": private_items,
     }
 
 
@@ -4274,7 +4556,7 @@ def my_projects():
             SELECT projects.id, projects.name, members.name AS member_name,
                    project_memberships.role
             FROM project_memberships
-            JOIN projects ON projects.id = project_memberships.project_id
+            JOIN projects ON projects.id = project_memberships.project_id AND projects.deleted_at IS NULL
             JOIN members ON members.id = project_memberships.member_id
             WHERE project_memberships.user_id = ?
             ORDER BY projects.id DESC
@@ -4469,6 +4751,7 @@ def create_project_invitation(project_id):
     expires_at = (now + timedelta(days=7)).isoformat()
     token = secrets.token_urlsafe(32)
     with closing(connect_db()) as db, db:
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
         if membership[1] != "owner":
             abort(403)
@@ -4476,7 +4759,7 @@ def create_project_invitation(project_id):
         member = db.execute(
             """
             SELECT id FROM members
-            WHERE id = ? AND project_id = ?
+            WHERE id = ? AND project_id = ? AND removed_at IS NULL
                 AND NOT EXISTS (
                     SELECT 1 FROM project_memberships
                     WHERE project_memberships.project_id = members.project_id
@@ -4536,7 +4819,7 @@ def accept_invitation(token):
             SELECT project_invitations.project_id, project_invitations.member_id,
                    projects.name AS project_name, members.name AS member_name
             FROM project_invitations
-            JOIN projects ON projects.id = project_invitations.project_id
+            JOIN projects ON projects.id = project_invitations.project_id AND projects.deleted_at IS NULL
             JOIN members ON members.id = project_invitations.member_id
                 AND members.project_id = project_invitations.project_id
             WHERE project_invitations.token_hash = ?
@@ -4569,6 +4852,11 @@ def accept_invitation(token):
                 abort(404)
 
             project_id, member_id = current_invitation
+            lock_member_changes(db, project_id)
+            if not db.execute("SELECT id FROM projects WHERE id=? AND deleted_at IS NULL", (project_id,)).fetchone():
+                abort(404)
+            if not db.execute("SELECT id FROM members WHERE id=? AND project_id=? AND removed_at IS NULL", (member_id,project_id)).fetchone():
+                abort(404)
             if get_project_membership(db, project_id, session["user_id"]):
                 abort(409, description="你的帳號已加入這個專案。")
             assigned_member = db.execute(
@@ -4640,6 +4928,111 @@ def project_page(project_id):
     )
 
 
+def lock_member_changes(db, project_id):
+    db.execute("UPDATE projects SET name = name WHERE id = ?", (project_id,))
+
+
+def require_owner(db, project_id):
+    membership = require_project_membership(db, project_id)
+    if membership["role"] != "owner":
+        abort(403)
+    return membership
+
+
+@app.post("/projects/<int:project_id>/members")
+@app.post("/projects/<int:project_id>/members/<int:member_id>/edit")
+@login_required
+def manage_member(project_id, member_id=None):
+    name = request.form.get("name", "").strip()
+    group = request.form.get("group", "").strip()
+    skills = request.form.get("skills", "").strip()
+    if not 1 <= len(name) <= 80 or len(group) > 80 or len(skills) > 500:
+        abort(400, description="請檢查姓名、組別及技能長度。")
+    with closing(connect_db()) as db, db:
+        lock_member_changes(db, project_id)
+        require_owner(db, project_id)
+        if not reserve_operation(db):
+            return redirect(url_for("project_page", project_id=project_id))
+        if member_id is None:
+            db.execute("INSERT INTO members (project_id,name,group_name,skills) VALUES (?,?,?,?)", (project_id,name,group,skills))
+        else:
+            result = db.execute("UPDATE members SET name=?,group_name=?,skills=? WHERE id=? AND project_id=? AND removed_at IS NULL", (name,group,skills,member_id,project_id))
+            if result.rowcount != 1:
+                abort(404)
+    flash("組員資料已儲存。", "success")
+    return redirect(url_for("project_page", project_id=project_id))
+
+
+@app.post("/projects/<int:project_id>/members/assign-task")
+@login_required
+def assign_member_task(project_id):
+    task_id = request.form.get("task_id", type=int)
+    member_id = request.form.get("member_id", type=int)
+    with closing(connect_db()) as db, db:
+        lock_member_changes(db, project_id)
+        require_owner(db, project_id)
+        if not db.execute("SELECT member_id FROM project_memberships WHERE project_id=? AND member_id=?", (project_id,member_id)).fetchone():
+            abort(400, description="請選擇已加入的組員。")
+        result = db.execute("UPDATE tasks SET owner_id=?,status='進行中' WHERE id=? AND project_id=? AND owner_id IS NULL AND status='待認領'", (member_id,task_id,project_id))
+        if result.rowcount != 1:
+            abort(409, description="任務已被認領或不存在。")
+    flash("任務已指派。", "success")
+    return redirect(url_for("project_page", project_id=project_id))
+
+
+@app.post("/projects/<int:project_id>/members/<int:member_id>/remove")
+@login_required
+def remove_member(project_id, member_id):
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(connect_db()) as db, db:
+        lock_member_changes(db, project_id)
+        owner = require_owner(db, project_id)
+        if owner["member_id"] == member_id:
+            abort(403, description="不可移除專案建立者。")
+        member = db.execute("SELECT id, removal_history FROM members WHERE id=? AND project_id=? AND removed_at IS NULL", (member_id,project_id)).fetchone()
+        if member is None:
+            abort(404)
+        linked = db.execute("SELECT user_id, role FROM project_memberships WHERE project_id=? AND member_id=?", (project_id,member_id)).fetchone()
+        if linked and linked["role"] == "owner":
+            abort(403)
+        # Preserve original assignment and submission information before releasing work.
+        tasks = db.execute("SELECT id, owner_id, reviewer_id, status, submission_url, return_reason FROM tasks WHERE project_id=? AND (owner_id=? OR reviewer_id=?) AND status NOT IN ('已完成','已取消')", (project_id,member_id,member_id)).fetchall()
+        history = json.loads(member["removal_history"] or "[]")
+        history.append({"removed_at":now,"tasks":[dict(row) for row in tasks]})
+        db.execute("UPDATE members SET removed_at=?,removed_user_id=?,removal_history=? WHERE id=? AND project_id=?", (now,linked["user_id"] if linked else None,json.dumps(history,ensure_ascii=False),member_id,project_id))
+        db.execute("UPDATE project_invitations SET revoked_at=? WHERE project_id=? AND member_id=? AND revoked_at IS NULL AND accepted_at IS NULL", (now,project_id,member_id))
+        db.execute("DELETE FROM project_memberships WHERE project_id=? AND member_id=?", (project_id,member_id))
+        db.execute("UPDATE tasks SET owner_id=NULL,reviewer_id=NULL,status='待認領',submission_url=NULL,return_reason=NULL WHERE project_id=? AND owner_id=? AND status NOT IN ('已完成','已取消')", (project_id,member_id))
+        db.execute("UPDATE tasks SET reviewer_id=NULL,status='進行中',return_reason='原確認人已離開，請重新交件。' WHERE project_id=? AND reviewer_id=? AND status='待確認'", (project_id,member_id))
+    session["relay_undo"] = url_for("restore_member", project_id=project_id, member_id=member_id)
+    flash("組員已移除，可於72小時內復原。未完成任務已釋出或退回。", "success")
+    return redirect(url_for("project_page", project_id=project_id))
+
+
+@app.post("/projects/<int:project_id>/members/<int:member_id>/restore")
+@login_required
+def restore_member(project_id, member_id):
+    cutoff = (datetime.now(timezone.utc)-timedelta(hours=72)).isoformat()
+    with closing(connect_db()) as db, db:
+        lock_member_changes(db, project_id)
+        require_owner(db, project_id)
+        member = db.execute("SELECT removed_user_id, removal_history FROM members WHERE id=? AND project_id=? AND removed_at > ?", (member_id,project_id,cutoff)).fetchone()
+        if member is None:
+            abort(404, description="組員不存在或已超過復原期限。")
+        user_id = member["removed_user_id"]
+        if user_id is not None:
+            if get_project_membership(db, project_id, user_id):
+                abort(409, description="原帳號已使用其他名額加入，請先處理該名額。")
+            db.execute("INSERT INTO project_memberships (project_id,user_id,member_id,role) VALUES (?,?,?,'member')", (project_id,user_id,member_id))
+        db.execute("UPDATE members SET removed_at=NULL,removed_user_id=NULL WHERE id=? AND project_id=?", (member_id,project_id))
+        history = json.loads(member["removal_history"] or "[]")
+        for task in (history[-1]["tasks"] if history else []):
+            if task["owner_id"] == member_id:
+                db.execute("UPDATE tasks SET owner_id=?,status='進行中' WHERE id=? AND project_id=? AND owner_id IS NULL AND reviewer_id IS NULL AND status='待認領'", (member_id,task["id"],project_id))
+    flash("組員已復原。尚未分配的原任務已恢復，現有分工不受影響。", "success")
+    return redirect(url_for("project_page", project_id=project_id))
+
+
 @app.route("/projects/<int:project_id>/tasks", methods=["GET", "POST"])
 @login_required
 def project_tasks_page(project_id):
@@ -4665,6 +5058,11 @@ def project_tasks_page(project_id):
                 task_error = "請選擇有效的交件日期。"
             if not 1 <= len(title) <= 100:
                 task_error = "請輸入 1 到 100 字的任務名稱。"
+            if task_error is None and request.form.get("check_deadline") == "1" and request.form.get("confirm_past") != "1":
+                local_now = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
+                deadline = datetime.fromisoformat(f"{due_date}T{due_time or '23:59:59'}")
+                if deadline < local_now:
+                    task_error = "截止時間已過，請重新填寫並勾選確認發布。"
             if task_error is None:
                 if not reserve_operation(db):
                     return redirect(url_for("project_tasks_page", project_id=project_id))
@@ -4758,7 +5156,7 @@ def resolve_calendar_member(db, project_id, member_value):
         abort(400, description="請選擇有效的組員。")
 
     member = db.execute(
-        "SELECT id FROM members WHERE id = ? AND project_id = ?",
+        "SELECT id FROM members WHERE id = ? AND project_id = ? AND removed_at IS NULL",
         (member_id, project_id),
     ).fetchone()
     if member is None:
@@ -4832,7 +5230,7 @@ def load_calendar_events(db, project_id, month_start, month_end, member_id):
     """
     task_params = [project_id, month_start.isoformat(), month_end.isoformat()]
     if member_id is not None:
-        task_query += " AND (tasks.owner_id = ? OR tasks.owner_id IS NULL)"
+        task_query += " AND tasks.owner_id = ?"
         task_params.append(member_id)
     task_query += " ORDER BY tasks.due_date, tasks.id"
     task_rows = db.execute(task_query, task_params).fetchall()
@@ -4844,8 +5242,8 @@ def load_calendar_events(db, project_id, month_start, month_end, member_id):
         JOIN meeting_slots
             ON meeting_slots.id = meetings.finalized_slot_id
             AND meeting_slots.meeting_id = meetings.id
-        WHERE meetings.project_id = ?
-            AND meetings.status = '已定案'
+        WHERE meetings.project_id = ? AND meetings.deleted_at IS NULL
+            AND meetings.status = '已定案' AND meetings.deleted_at IS NULL
             AND meeting_slots.starts_at >= ?
             AND meeting_slots.starts_at < ?
     """
@@ -4875,7 +5273,7 @@ def load_calendar_events(db, project_id, month_start, month_end, member_id):
             "date": date.fromisoformat(task["due_date"]),
             "label": "任務截止",
             "title": task["title"],
-            "time_text": task["due_time"] or "日期",
+            "time_text": task["due_time"] or "全天",
             "status": task["status"],
             "owner_id": task["owner_id"],
             "owner_name": task["owner_name"],
@@ -4888,7 +5286,7 @@ def load_calendar_events(db, project_id, month_start, month_end, member_id):
                calendar_events.starts_at, calendar_events.ends_at,
                calendar_events.created_by
         FROM calendar_events
-        WHERE calendar_events.project_id = ?
+        WHERE calendar_events.project_id = ? AND calendar_events.deleted_at IS NULL
             AND calendar_events.event_date >= ?
             AND calendar_events.event_date < ?
     """
@@ -4970,9 +5368,9 @@ def load_cancelled_tasks(db, project_id, member_id):
         FROM tasks
         LEFT JOIN members ON members.id = tasks.owner_id
         WHERE tasks.project_id = ?
-            AND tasks.status = '已取消'
+            AND tasks.status = '已取消' AND tasks.cancelled_at > ?
     """
-    params = [project_id]
+    params = [project_id, (datetime.now(timezone.utc)-timedelta(hours=72)).replace(microsecond=0).isoformat()]
     if member_id is not None:
         query += " AND (tasks.owner_id = ? OR tasks.owner_id IS NULL)"
         params.append(member_id)
@@ -5027,7 +5425,7 @@ def project_calendar(project_id):
             """
             SELECT id, name
             FROM members
-            WHERE project_id = ?
+            WHERE project_id = ? AND removed_at IS NULL
             ORDER BY id
             """,
             (project_id,),
@@ -5052,7 +5450,7 @@ def project_calendar(project_id):
                     SELECT id, title, event_date, is_all_day,
                            starts_at, ends_at, created_by
                     FROM calendar_events
-                    WHERE id = ? AND project_id = ?
+                    WHERE id = ? AND project_id = ? AND deleted_at IS NULL
                     """,
                     (edit_id, project_id),
                 ).fetchone()
@@ -5119,6 +5517,8 @@ def project_calendar(project_id):
     previous_month = (month_start - timedelta(days=1)).strftime("%Y-%m")
     next_month = month_end.strftime("%Y-%m")
 
+    if selected_day is None:
+        selected_day = date.today() if date.today().strftime("%Y-%m") == month_value else month_start
     if target_item_id:
         target_event = next(
             (
@@ -5195,6 +5595,7 @@ def save_calendar_item(project_id):
         abort(400, description="名稱請輸入 1 到 100 字。")
 
     with closing(connect_db()) as db, db:
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
         if not reserve_operation(db):
             return redirect_to_calendar(project_id, month, member_id, event_date)
@@ -5223,7 +5624,7 @@ def save_calendar_item(project_id):
                     """
                     SELECT id, created_by
                     FROM calendar_events
-                    WHERE id = ? AND project_id = ?
+                    WHERE id = ? AND project_id = ? AND deleted_at IS NULL
                     """,
                     (edit_id, project_id),
                 ).fetchone()
@@ -5355,12 +5756,13 @@ def delete_calendar_item(project_id, kind, item_id):
         abort(404)
 
     with closing(connect_db()) as db, db:
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
         item = db.execute(
             """
             SELECT id, created_by
             FROM calendar_events
-            WHERE id = ? AND project_id = ?
+            WHERE id = ? AND project_id = ? AND deleted_at IS NULL
             """,
             (item_id, project_id),
         ).fetchone()
@@ -5369,10 +5771,11 @@ def delete_calendar_item(project_id, kind, item_id):
         if not calendar_can_manage_event(db, project_id, membership, item):
             abort(403)
         db.execute(
-            "DELETE FROM calendar_events WHERE id = ? AND project_id = ?",
-            (item_id, project_id),
+            "UPDATE calendar_events SET deleted_at=? WHERE id = ? AND project_id = ? AND deleted_at IS NULL",
+            (datetime.now(timezone.utc).isoformat(), item_id, project_id),
         )
 
+    session["relay_undo"] = url_for("restore_team_event",project_id=project_id,item_id=item_id)
     return redirect_to_calendar(project_id, month, member_id, day)
 
 
@@ -5385,6 +5788,7 @@ def cancel_calendar_task(project_id, task_id):
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
     with closing(connect_db()) as db, db:
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
         task = db.execute(
             """
@@ -5414,6 +5818,7 @@ def cancel_calendar_task(project_id, task_id):
             ),
         )
 
+    session["relay_undo"] = url_for("restore_calendar_task",project_id=project_id,task_id=task_id)
     return redirect_to_calendar(project_id, month, member_id, day)
 
 
@@ -5425,14 +5830,15 @@ def restore_calendar_task(project_id, task_id):
     day = request.form.get("day", "").strip() or None
 
     with closing(connect_db()) as db, db:
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
         task = db.execute(
             """
             SELECT id, status, owner_id, previous_status
             FROM tasks
-            WHERE id = ? AND project_id = ? AND status = '已取消'
+            WHERE id = ? AND project_id = ? AND status = '已取消' AND cancelled_at > ?
             """,
-            (task_id, project_id),
+            (task_id, project_id, (datetime.now(timezone.utc)-timedelta(hours=72)).replace(microsecond=0).isoformat()),
         ).fetchone()
         if task is None:
             abort(404)
@@ -5443,14 +5849,42 @@ def restore_calendar_task(project_id, task_id):
         db.execute(
             """
             UPDATE tasks
-            SET status = ?, previous_status = NULL,
-                cancelled_at = NULL, cancelled_by = NULL
+            SET status = CASE WHEN owner_id IN (SELECT id FROM members WHERE removed_at IS NOT NULL) THEN '待認領' ELSE ? END,
+                reviewer_id = CASE WHEN owner_id IN (SELECT id FROM members WHERE removed_at IS NOT NULL) THEN NULL ELSE reviewer_id END,
+                submission_url = CASE WHEN owner_id IN (SELECT id FROM members WHERE removed_at IS NOT NULL) THEN NULL ELSE submission_url END,
+                owner_id = CASE WHEN owner_id IN (SELECT id FROM members WHERE removed_at IS NOT NULL) THEN NULL ELSE owner_id END,
+                previous_status = NULL, cancelled_at = NULL, cancelled_by = NULL
             WHERE id = ? AND project_id = ?
             """,
             (task["previous_status"], task_id, project_id),
         )
 
     return redirect_to_calendar(project_id, month, member_id, day)
+
+
+@app.post("/tasks/<int:task_id>/progress")
+@login_required
+def update_task_progress(task_id):
+    percent = request.form.get("progress_percent", type=int)
+    state = request.form.get("work_state", "")
+    notes = [request.form.get(key, "").strip() for key in ("progress_done", "progress_next", "progress_note")]
+    if percent is None or not 0 <= percent <= 100 or state not in ("正常進行", "等待中", "遇到阻礙") or any(len(note) > 1000 for note in notes):
+        abort(400, description="進度或回報內容格式錯誤。")
+    if state == "遇到阻礙" and not notes[2]:
+        abort(400, description="請填寫阻礙說明。")
+    with closing(connect_db()) as db, db:
+        task = db.execute("SELECT project_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if task is None:
+            abort(404)
+        project_id = task[0]
+        lock_member_changes(db, project_id)
+        membership = require_project_membership(db, project_id)
+        now = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+        result = db.execute("""UPDATE tasks SET progress_percent=?, work_state=?, progress_done=?, progress_next=?, progress_note=?, progress_updated_at=? WHERE id=? AND owner_id=? AND status='進行中'""", (percent, state, *notes, now, task_id, membership[0]))
+        if result.rowcount != 1:
+            abort(403, description="只有進行中任務的負責人可以更新進度。")
+        db.execute("""INSERT INTO task_progress_history (task_id,member_id,progress_percent,work_state,progress_done,progress_next,progress_note,created_at) VALUES (?,?,?,?,?,?,?,?)""", (task_id,membership[0],percent,state,*notes,now))
+    return redirect(url_for("project_tasks_page", project_id=project_id, task_id=task_id))
 
 
 @app.post("/tasks/<int:task_id>/claim")
@@ -5464,6 +5898,7 @@ def claim_task(task_id):
             abort(404)
 
         project_id = task[0]
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
 
         result = db.execute(
@@ -5510,6 +5945,7 @@ def submit_task(task_id):
             abort(404)
 
         project_id, owner_id, status = task
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
         if status != "進行中":
             abort(400, description="只有進行中的任務可以交件。")
@@ -5564,6 +6000,7 @@ def review_task(task_id):
             abort(404)
 
         project_id, reviewer_id, status = task
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
         if status != "待確認":
             abort(400, description="只有待確認的任務可以審核。")
@@ -5614,6 +6051,15 @@ def project_meetings_page(project_id):
         )
 
     title = request.form.get("meeting_title", "").strip()
+    vote_deadline = request.form.get("vote_deadline", "").strip() or None
+    if vote_deadline:
+        try:
+            deadline = datetime.fromisoformat(vote_deadline)
+            if deadline.tzinfo is not None or deadline <= datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None):
+                raise ValueError()
+            vote_deadline = deadline.isoformat(timespec="seconds")
+        except ValueError:
+            abort(400, description="投票截止時間必須為未來的有效時間。")
     participant_values = request.form.getlist("participant_ids")
     start_values = request.form.getlist("slot_start")
     end_values = request.form.getlist("slot_end")
@@ -5656,6 +6102,7 @@ def project_meetings_page(project_id):
         ).fetchone()
         if project is None:
             abort(404)
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
         organizer_id = membership[0]
 
@@ -5676,11 +6123,11 @@ def project_meetings_page(project_id):
             return redirect(url_for("project_meetings_page", project_id=project_id))
         result = db.execute(
             """
-            INSERT INTO meetings (project_id, title, organizer_id)
-            VALUES (?, ?, ?)
+            INSERT INTO meetings (project_id, title, organizer_id, vote_deadline)
+            VALUES (?, ?, ?, ?)
             RETURNING id
             """,
-            (project_id, title, organizer_id),
+            (project_id, title, organizer_id, vote_deadline),
         )
         meeting_id = result.fetchone()[0]
         result.close()
@@ -5714,12 +6161,15 @@ def respond_to_meeting_slot(meeting_id, slot_id):
 
     with closing(connect_db()) as db, db:
         meeting = db.execute(
-            "SELECT project_id, status FROM meetings WHERE id = ?",
+            "SELECT project_id, status, vote_deadline FROM meetings WHERE id = ? AND deleted_at IS NULL",
             (meeting_id,),
         ).fetchone()
         if meeting is None:
             abort(404)
-        project_id, status = meeting
+        project_id, status, vote_deadline = meeting
+        if vote_deadline and datetime.fromisoformat(vote_deadline) <= datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None):
+            abort(400, description="投票已截止。")
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
         if status != "徵求回覆":
             abort(400, description="這場會議已定案，不能再修改回覆。")
@@ -5814,6 +6264,8 @@ RELAY_DESIGN = '<style id="relay-design">\nbody {font-family: system-ui, -apple-
 
 RELAY_PHASE2B = '\n<style id="relay-phase2b">\n.relay-notice {padding:12px 16px;border:1px solid var(--color-border,#b7c9bb);border-radius:10px;background:var(--color-surface,#fff);color:var(--color-text,#18231b);border-left:4px solid #23825d;overflow-wrap:anywhere;}\nbody[style*="--color-bg: #121517"] :is(.calendar-items li,.calendar-items li[data-kind],.project-card:hover,.calendar-day-link:hover) {background:#30363a;color:#f4f6f5;}\nbody[style*="--color-bg: #121517"] :is(.project-nav a[aria-current],.status,.project-card h2) {color:#f4f6f5;}\nbody[style*="--color-bg: #121517"] :is(.progress-bar) {background:#aeb8b1;}\nbody[style*="--color-bg: #121517"] :is(.calendar-items li a,.calendar-day-link) {color:#f4f6f5;}\nbody[style*="--color-bg: #121517"] :is(.task-status--pending,.task-status--active,.task-status--review,.task-status--done) {color:#18231b;}\n</style>\n'
 
+RELAY_PHASE3A = '<style id="relay-phase3a">\n.relay-nav > a strong {font-size:1.55rem;letter-spacing:.025em;}\n.relay-nav {margin-bottom:10px;}\n.dashboard-count {color:var(--color-text);font-size:2rem;}\n.dashboard-card {padding:14px;box-shadow:none;}\n.dashboard-card h2 {font-size:1.1rem;margin:0 0 8px;}\n.dashboard-card p {margin:6px 0;}\n.dashboard-card li {padding:6px 0;}\n.dashboard-grid {gap:10px;}\n.dashboard-card[data-dashboard-card="tasks"],.dashboard-card[data-dashboard-card="schedule"] {grid-column:1/-1;}\n.relay-click-card {position:relative;}\n.relay-click-card a::after {content:"";position:absolute;inset:0;border-radius:inherit;}\n.relay-click-card:focus-within {outline:2px solid var(--color-focus);}\n.relay-global-nav {display:flex;gap:6px;flex-wrap:wrap;background:var(--color-surface,#fff);border:1px solid var(--color-border,#ddd);padding:8px;border-radius:10px;margin-bottom:14px;}\n.relay-global-nav a {display:block;padding:9px 12px;color:var(--color-text,#262626);text-decoration:none;border-radius:7px;font-size:.9rem;}\n.relay-global-nav a[aria-current="page"] {background:var(--color-accent,#eee);font-weight:700;}\n.relay-account-logout {margin-top:18px;}\nbody[style*="--color-bg: #121517"] :is(.dashboard-count,.dashboard-meta,.theme-picker-button,.project-nav a,.relay-global-nav a) {color:var(--color-text);}\nbody[style*="--color-bg: #121517"] .progress-track {background:#343b40;}\nbody[style*="--color-bg: #121517"] .progress-bar {background:#d1d5db;}\n@media(min-width:1050px){body.relay-workspace {padding-left:190px;box-sizing:border-box;max-width:1500px;}.relay-global-nav {position:fixed;left:12px;top:16px;width:160px;flex-direction:column;z-index:20;}.relay-global-nav a {width:100%;box-sizing:border-box;}}\n@media(max-width:699px){body.relay-workspace {padding-bottom:calc(78px + env(safe-area-inset-bottom));}.relay-global-nav {position:fixed;bottom:0;left:0;right:0;margin:0;border-radius:0;z-index:30;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));padding:6px 4px calc(6px + env(safe-area-inset-bottom));}.relay-global-nav a {text-align:center;padding:12px 2px;font-size:.8rem;}.dashboard-grid {grid-template-columns:repeat(2,minmax(0,1fr));}.dashboard-card {padding:10px;}.dashboard-card h2 {font-size:1rem;}.dashboard-card p,.dashboard-card a {font-size:.85rem;}.dashboard-count {font-size:1.8rem!important;}.dashboard-actions a,.dashboard-actions button {flex:0 1 auto;}.dashboard-header {gap:8px;}.theme-picker-panel {bottom:64px;}.project-nav {display:flex;flex-wrap:wrap;gap:6px;}.project-nav a {flex:1 1 42%;padding:8px;}}\n</style>'
+
 @app.after_request
 def add_phase2_interactions(response):
     if response.mimetype == "text/html" and not response.direct_passthrough:
@@ -5821,9 +6273,26 @@ def add_phase2_interactions(response):
         html = re.sub(r'(<form\b[^>]*\bmethod=["\']post["\'][^>]*>)',
                       lambda m: m.group(1) + '<input type="hidden" name="operation_token" value="' + secrets.token_hex(16) + '">',
                       html, flags=re.IGNORECASE)
-        html = html.replace("</head>", RELAY_DESIGN + RELAY_PHASE2B + "</head>", 1)
+        html = html.replace("</head>", RELAY_DESIGN + RELAY_PHASE2B + RELAY_PHASE3A + RELAY_PHASE3D + RELAY_PHASE4C + PWA_HEAD + "</head>", 1)
+        if session.get("user_id") is not None and request.endpoint in {
+            "personal_dashboard", "my_projects", "account_settings", "create_project",
+            "project_page", "project_tasks_page", "project_meetings_page", "project_calendar", "personal_calendar", "trash_page"
+        }:
+            links = [("personal_dashboard", "總覽"), ("my_projects", "專案"),
+                     ("personal_calendar", "行事曆"), ("trash_page", "垃圾桶"), ("account_settings", "帳號")]
+            nav = '<nav class="relay-global-nav" aria-label="主要功能">' + ''.join(
+                '<a href="' + url_for(endpoint) + '"' +
+                (' aria-current="page"' if request.endpoint == endpoint else '') +
+                '>' + label + '</a>' for endpoint, label in links
+            ) + '</nav>'
+            html = re.sub(r'(<body)(\s[^>]*>)', lambda m: m.group(1) + ' class="relay-workspace"' + m.group(2) + nav, html, count=1)
+        if request.method == "GET" and response.status_code == 200 and session.get("user_id") and "</body>" in html:
+            undo = session.pop("relay_undo", None)
+            if undo:
+                notice = '<aside role="status" class="relay-notice" style="position:fixed;bottom:90px;right:12px;z-index:100;max-width:85vw">已移至垃圾桶。<form method="post" action="' + str(escape(undo)) + '"><input type="hidden" name="csrf_token" value="' + str(escape(generate_csrf())) + '"><button type="submit">立即復原</button></form><button type="button" onclick="this.parentElement.remove()">關閉</button></aside>'
+                html = html.replace("</body>", notice + "</body>", 1)
         if "</body>" in html:
-            response.set_data(html.replace("</body>", PHASE2_SCRIPT + "</body>", 1))
+            response.set_data(html.replace("</body>", PHASE2_SCRIPT + RELAY_LIVE_SCRIPT + PWA_SCRIPT + '<script id="relay-past-warning">document.addEventListener(\'submit\',function(e){const f=e.target;if(!(f instanceof HTMLFormElement))return;const d=new FormData(f), dates=[];const add=(day,time)=>{if(day)dates.push(day+\'T\'+(time||\'23:59\'));};add(d.get(\'due_date\'),d.get(\'due_time\'));add(d.get(\'event_date\'),d.get(\'event_time\')||d.get(\'starts_at\')||d.get(\'due_time\'));for(const v of d.getAll(\'slot_start\'))if(v)dates.push(v);const now=new Date(Date.now()+8*3600000).toISOString().slice(0,16);if(dates.some(v=>v.slice(0,16)<now)){if(!window.confirm(\'所選時間已過，確定仍要儲存？\')){e.preventDefault();e.stopImmediatePropagation();return;}let c=f.querySelector(\'[name="confirm_past"]\');if(!c){c=document.createElement(\'input\');c.type=\'hidden\';c.name=\'confirm_past\';f.appendChild(c);}c.value=\'1\';if(c.type===\'checkbox\')c.checked=true;}},true);</script>' + "</body>", 1))
     if response.mimetype == "text/html":
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -5843,18 +6312,21 @@ def finalize_meeting(meeting_id):
             """
             SELECT project_id, organizer_id, status
             FROM meetings
-            WHERE id = ?
+            WHERE id = ? AND deleted_at IS NULL
             """,
             (meeting_id,),
         ).fetchone()
         if meeting is None:
             abort(404)
         project_id, organizer_id, status = meeting
+        lock_member_changes(db, project_id)
         membership = require_project_membership(db, project_id)
         if status != "徵求回覆":
             abort(400, description="這場會議已經定案。")
         if membership[0] != organizer_id:
-            abort(403, description="只有發起人可以定案。")
+            removed = db.execute("SELECT removed_at FROM members WHERE id=? AND project_id=?", (organizer_id,project_id)).fetchone()
+            if membership["role"] != "owner" or not removed or not removed["removed_at"]:
+                abort(403, description="只有發起人可以定案。")
 
         slot = db.execute(
             "SELECT id FROM meeting_slots WHERE id = ? AND meeting_id = ?",
@@ -5872,7 +6344,7 @@ def finalize_meeting(meeting_id):
                 ON meeting_responses.slot_id = ?
                 AND meeting_responses.member_id = meeting_participants.member_id
             WHERE meeting_participants.meeting_id = ?
-                AND meeting_responses.member_id IS NULL
+                AND meeting_responses.member_id IS NULL AND members.removed_at IS NULL
             ORDER BY members.id
             """,
             (slot_id, meeting_id),
@@ -5896,3 +6368,270 @@ def finalize_meeting(meeting_id):
             abort(409, description="會議狀態已變更，請重新載入頁面。")
 
     return redirect(url_for("project_meetings_page", project_id=project_id))
+RELAY_PHASE3D = '''<style>
+.relay-dot {display:inline-block;width:7px;height:7px;border-radius:50%;background:#2563eb;margin:2px;}
+.relay-dot[data-kind="todo"] {background:#16a34a;}.relay-dot[data-kind="schedule"] {background:#9333ea;}.relay-dot[data-kind="meeting"] {background:#d97706;}
+@media(max-width:700px){.calendar-table td {height:48px!important;}.calendar-mobile-count {gap:2px;min-height:12px!important;}.calendar-table .calendar-day-link {min-height:26px;min-width:26px;}.month-nav a {flex:0 1 auto!important;}}
+</style>'''
+
+PERSONAL_CALENDAR_PAGE = '''<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>個人行事曆</title><style>
+body {background:var(--color-bg);color:var(--color-text);max-width:1000px;margin:auto;padding:18px;box-sizing:border-box} a {color:var(--color-text)} .pc-panel {background:var(--color-surface);border:1px solid var(--color-border);border-radius:12px;padding:14px;margin:12px 0} .pc-head {display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap} .pc-grid {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px;text-align:center} .pc-day {min-height:48px;padding:5px 0;text-decoration:none;border-radius:8px;display:flex;flex-direction:column;align-items:center;justify-content:center} .pc-day[aria-current] {outline:2px solid var(--color-primary);background:var(--color-accent)} .pc-row {border-bottom:1px solid var(--color-border);padding:12px 0;overflow-wrap:anywhere} .pc-row:last-child {border:0} .pc-form {display:flex;flex-wrap:wrap;gap:10px;align-items:end} .pc-form label {display:grid;gap:4px;flex:1 1 135px} input,select,button {font:inherit;max-width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--color-border);border-radius:7px;background:var(--color-surface);color:var(--color-text)} button {cursor:pointer} .pc-actions {display:flex;gap:8px;flex-wrap:wrap;margin-top:8px} .pc-actions form {margin:0} small {color:var(--color-muted)}
+</style></head><body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-accent: {{ theme.accent }};"><header class="pc-head"><h1>個人行事曆</h1><a href="{{ url_for('personal_dashboard') }}">回到總覽</a></header>
+<section class="pc-panel"><div class="pc-head"><a href="{{ url_for('personal_calendar',month=previous) }}">‹ 上月</a><strong>{{ month }}</strong><a href="{{ url_for('personal_calendar') }}">今天</a><a href="{{ url_for('personal_calendar',month=following) }}">下月 ›</a></div><div class="pc-grid">{% for weekday in '一二三四五六日' %}<small>{{ weekday }}</small>{% endfor %}{% for day in days %}{% if day %}<a class="pc-day" href="{{ url_for('personal_calendar',month=month,day=day) }}" {% if day==selected %}aria-current="date"{% endif %}>{{ day[-2:]|int }}<span>{% for kind in ['task','todo','schedule','meeting'] %}{% if grouped.get(day,[])|selectattr('kind','equalto',kind)|list %}<i class="relay-dot" data-kind="{{ kind }}"></i>{% endif %}{% endfor %}</span></a>{% else %}<span></span>{% endif %}{% endfor %}</div><small>藍：任務　綠：待辦　紫：行程　橙：會議</small></section>
+<section class="pc-panel"><h2>{{ selected }} 的項目</h2>{% for item in grouped.get(selected,[]) %}<article class="pc-row" id="personal-item-{{ item.kind }}-{{ item.id }}"><i class="relay-dot" data-kind="{{ item.kind }}"></i>{% if item.completed %}<s>{{ item.title }}</s>{% else %}<strong>{{ item.title }}</strong>{% endif %} <small>{{ item.time_text }} · {{ item.source }}</small>{% if item.link %}<p><a href="{{ item.link }}">查看原始項目 ›</a></p>{% else %}<div class="pc-actions"><a href="{{ url_for('personal_calendar',month=month,day=selected,edit=item.id) }}">編輯</a>{% for action,label in [('toggle','取消完成' if item.completed else '完成'),('delete','刪除')] %}{% if action!='toggle' or item.kind=='todo' %}<form method="post" action="{{ url_for('personal_calendar_action',item_id=item.id,action=action) }}" {% if action=='delete' %}onsubmit="return confirm('確定刪除？')"{% endif %}><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>{{ label }}</button></form>{% endif %}{% endfor %}</div>{% endif %}</article>{% else %}<p>當天沒有項目。</p>{% endfor %}</section>
+<section class="pc-panel"><h2>{{ '編輯私人項目' if editing else '新增私人項目' }}</h2><form method="post" class="pc-form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="edit_id" value="{{ editing.id if editing else '' }}"><label>類型<select name="kind"><option value="todo">待辦</option><option value="schedule" {% if editing and editing.kind=='schedule' %}selected{% endif %}>行程</option></select></label><label>名稱<input name="title" maxlength="100" required value="{{ editing.title if editing else '' }}"></label><label>日期<input type="date" name="event_date" required value="{{ editing.event_date if editing else selected }}"></label><label>時間（選填）<input type="time" name="event_time" value="{{ editing.event_time or '' if editing else '' }}"></label><label><span>過去時間確認</span><span><input type="checkbox" name="confirm_past" value="1"> 確認使用過去時間</span></label><button>儲存</button></form><small>未填時間為全天；私人項目只有自己能查看。</small></section>
+{% if deleted %}<section class="pc-panel"><h2>最近刪除（72小時內）</h2>{% for item in deleted %}<form method="post" action="{{ url_for('personal_calendar_action',item_id=item.id,action='restore') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{{ item.title }} <button>復原</button></form>{% endfor %}</section>{% endif %}</body></html>'''
+
+@app.route('/calendar', methods=['GET','POST'])
+@login_required
+def personal_calendar():
+    uid = session['user_id']
+    with closing(connect_db()) as db, db:
+        if request.method == 'POST':
+            title = request.form.get('title','').strip()
+            kind = request.form.get('kind','')
+            day = parse_calendar_item_date(request.form.get('event_date',''))
+            time = parse_optional_calendar_time(request.form.get('event_time',''))
+            if kind not in ('todo','schedule') or not 1 <= len(title) <= 100: abort(400)
+            if datetime.fromisoformat(day+'T'+(time or '23:59:59')) < datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None) and request.form.get('confirm_past') != '1':
+                abort(400, description='時間已過，請返回並勾選確認。')
+            if reserve_operation(db):
+                edit_id = request.form.get('edit_id',type=int)
+                if edit_id:
+                    result = db.execute('UPDATE personal_calendar_items SET kind=?,title=?,event_date=?,event_time=? WHERE id=? AND user_id=? AND deleted_at IS NULL',(kind,title,day,time,edit_id,uid))
+                    if result.rowcount != 1: abort(404)
+                else:
+                    db.execute('INSERT INTO personal_calendar_items(user_id,kind,title,event_date,event_time) VALUES (?,?,?,?,?)',(uid,kind,title,day,time))
+            return redirect(url_for('personal_calendar',month=day[:7],day=day))
+        month,start,end = parse_calendar_month(request.args.get('month',''))
+        selected = request.args.get('day') or (date.today().isoformat() if date.today().strftime('%Y-%m')==month else start.isoformat())
+        selected = parse_calendar_item_date(selected)
+        if selected[:7]!=month: abort(400)
+        grouped = {}
+        def add(day,item): grouped.setdefault(day,[]).append(item)
+        for row in db.execute('SELECT * FROM personal_calendar_items WHERE user_id=? AND deleted_at IS NULL AND event_date>=? AND event_date<?',(uid,start.isoformat(),end.isoformat())).fetchall():
+            add(row['event_date'],dict(id=row['id'],kind=row['kind'],title=row['title'],time_text=row['event_time'] or '全天',completed=row['completed'],source='私人',link=None))
+        for project in db.execute('SELECT p.id,p.name,m.member_id FROM project_memberships m JOIN projects p ON p.id=m.project_id JOIN members ON members.id=m.member_id WHERE m.user_id=? AND p.deleted_at IS NULL AND members.removed_at IS NULL',(uid,)).fetchall():
+            for item in load_calendar_events(db,project['id'],start,end,project['member_id']):
+                day=item['date'].isoformat(); kind=item['kind']
+                link=url_for('project_tasks_page',project_id=project['id'],task_id=item['id']) if kind=='task' else url_for('project_calendar',project_id=project['id'],month=month,day=day,**({'item_kind':'meeting','item_id':item['id']} if kind=='meeting' else {}))
+                add(day,dict(id=item['id'],kind=kind,title=item['title'],time_text=item['time_text'],completed=item['status']=='已完成',source=project['name'],link=link))
+        for items in grouped.values(): items.sort(key=lambda item:(item['time_text']!='全天',item['time_text'],item['title']))
+        editing=None
+        if request.args.get('edit',type=int):
+            editing=db.execute('SELECT * FROM personal_calendar_items WHERE id=? AND user_id=? AND deleted_at IS NULL',(request.args.get('edit',type=int),uid)).fetchone()
+            if editing is None: abort(404)
+        cutoff=(datetime.now(timezone.utc)-timedelta(hours=72)).isoformat()
+        deleted=db.execute('SELECT id,title FROM personal_calendar_items WHERE user_id=? AND deleted_at>? ORDER BY deleted_at DESC',(uid,cutoff)).fetchall()
+    days=[date(start.year,start.month,d).isoformat() if d else None for week in calendar.monthcalendar(start.year,start.month) for d in week]
+    return render_template_string(PERSONAL_CALENDAR_PAGE,theme=theme_context(get_current_theme()),month=month,selected=selected,days=days,grouped=grouped,editing=editing,deleted=deleted,previous=(start-timedelta(days=1)).strftime('%Y-%m'),following=end.strftime('%Y-%m'))
+
+@app.post('/calendar/items/<int:item_id>/<action>')
+@login_required
+def personal_calendar_action(item_id,action):
+    uid=session['user_id']; now=datetime.now(timezone.utc)
+    with closing(connect_db()) as db, db:
+        row=db.execute('SELECT event_date FROM personal_calendar_items WHERE id=? AND user_id=?',(item_id,uid)).fetchone()
+        if row is None: abort(404)
+        if action=='delete': result=db.execute('UPDATE personal_calendar_items SET deleted_at=? WHERE id=? AND user_id=? AND deleted_at IS NULL',(now.isoformat(),item_id,uid))
+        elif action=='restore': result=db.execute('UPDATE personal_calendar_items SET deleted_at=NULL WHERE id=? AND user_id=? AND deleted_at>?',(item_id,uid,(now-timedelta(hours=72)).isoformat()))
+        elif action=='toggle': result=db.execute("UPDATE personal_calendar_items SET completed=1-completed WHERE id=? AND user_id=? AND deleted_at IS NULL AND kind='todo'",(item_id,uid))
+        else: abort(404)
+        if result.rowcount!=1: abort(404)
+    if action=='delete': session['relay_undo'] = url_for('personal_calendar_action',item_id=item_id,action='restore')
+    return redirect(url_for('personal_calendar',month=row['event_date'][:7],day=row['event_date']))
+
+
+@app.post('/projects/<int:project_id>/trash/<action>')
+@login_required
+def project_trash_action(project_id, action):
+    if action not in ('delete','restore'):
+        abort(404)
+    uid=session['user_id']
+    now=datetime.now(timezone.utc)
+    with closing(connect_db()) as db, db:
+        lock_member_changes(db,project_id)
+        row=db.execute("SELECT p.deleted_at,m.role FROM projects p JOIN project_memberships m ON m.project_id=p.id WHERE p.id=? AND m.user_id=?",(project_id,uid)).fetchone()
+        if row is None: abort(404)
+        if row['role']!='owner': abort(403)
+        if action=='delete':
+            if row['deleted_at'] is not None: abort(404)
+            db.execute('UPDATE projects SET deleted_at=? WHERE id=?',(now.isoformat(),project_id))
+        else:
+            if not row['deleted_at'] or datetime.fromisoformat(row['deleted_at'])+timedelta(hours=72)<=now: abort(404)
+            db.execute('UPDATE projects SET deleted_at=NULL WHERE id=?',(project_id,))
+    if action=='delete':
+        session['relay_undo'] = url_for('project_trash_action',project_id=project_id,action='restore')
+        if session.get('last_project_id')==project_id: session.pop('last_project_id',None)
+        flash('專案已移至垃圾桶，可於72小時內復原。','success')
+        return redirect(url_for('trash_page'))
+    flash('專案已復原。','success')
+    return redirect(url_for('project_page',project_id=project_id))
+
+
+@app.cli.command("trash-purge")
+@click.option("--apply", is_flag=True, help="實際清除；預設只預覽。")
+def trash_purge(apply):
+    cutoff=(datetime.now(timezone.utc)-timedelta(hours=72)).isoformat()
+    with closing(connect_db()) as db, db:
+        for table in ("personal_calendar_items", "calendar_events"):
+            count=db.execute(f"SELECT COUNT(*) FROM {table} WHERE deleted_at<=?",(cutoff,)).fetchone()[0]
+            click.echo(f"{table}: {count}")
+            if apply:
+                db.execute(f"DELETE FROM {table} WHERE deleted_at<=?",(cutoff,))
+        click.echo("已保留專案、組員、任務及會議關聯歷史。")
+
+
+@app.get('/trash')
+@login_required
+def trash_page():
+    uid = session['user_id']
+    now = datetime.now(timezone.utc)
+    cutoff = (now-timedelta(hours=72)).isoformat()
+    entries = []
+    def add(title, kind, scope, stamp, action):
+        remaining = (datetime.fromisoformat(stamp)+timedelta(hours=72)-now).total_seconds()
+        if remaining > 0:
+            minutes = int(remaining // 60)
+            entries.append(dict(title=title, kind=kind, scope=scope, remaining=f'{minutes//60} 小時 {minutes%60} 分鐘', action=action, stamp=stamp))
+    with closing(connect_db()) as db, db:
+        for row in db.execute("SELECT p.id,p.name,p.deleted_at FROM projects p JOIN project_memberships m ON m.project_id=p.id WHERE m.user_id=? AND m.role='owner' AND p.deleted_at>?", (uid,cutoff)).fetchall():
+            add(row['name'],'專案',row['name'],row['deleted_at'],url_for('project_trash_action',project_id=row['id'],action='restore'))
+        # Only private items are physically purged here; shared records retain history.
+        db.execute('DELETE FROM personal_calendar_items WHERE user_id=? AND deleted_at<=?', (uid,cutoff))
+        for row in db.execute('SELECT id,title,kind,deleted_at FROM personal_calendar_items WHERE user_id=? AND deleted_at>?',(uid,cutoff)).fetchall():
+            add(row['title'], '私人待辦' if row['kind']=='todo' else '私人行程', '私人', row['deleted_at'], url_for('personal_calendar_action',item_id=row['id'],action='restore'))
+        for project in db.execute('SELECT p.id,p.name FROM projects p JOIN project_memberships m ON p.id=m.project_id WHERE m.user_id=? AND p.deleted_at IS NULL',(uid,)).fetchall():
+            pid=project['id']; membership=require_project_membership(db,pid)
+            for row in db.execute("SELECT id,title,owner_id,cancelled_at FROM tasks WHERE project_id=? AND status='已取消' AND cancelled_at IS NOT NULL",(pid,)).fetchall():
+                if calendar_can_manage_task(db,pid,membership,row):
+                    add(row['title'],'團隊任務',project['name'],row['cancelled_at'],url_for('restore_calendar_task',project_id=pid,task_id=row['id']))
+            for row in db.execute('SELECT id,title,created_by,deleted_at FROM calendar_events WHERE project_id=? AND deleted_at>?',(pid,cutoff)).fetchall():
+                if calendar_can_manage_event(db,pid,membership,row):
+                    add(row['title'],'團隊行程',project['name'],row['deleted_at'],url_for('restore_team_event',project_id=pid,item_id=row['id']))
+            for row in db.execute('SELECT id,title,organizer_id,deleted_at FROM meetings WHERE project_id=? AND deleted_at>?',(pid,cutoff)).fetchall():
+                if membership['role']=='owner' or membership['member_id']==row['organizer_id']:
+                    add(row['title'],'會議',project['name'],row['deleted_at'],url_for('meeting_trash_action',meeting_id=row['id'],action='restore'))
+            if membership['role']=='owner':
+                for row in db.execute('SELECT id,name,removed_at FROM members WHERE project_id=? AND removed_at IS NOT NULL',(pid,)).fetchall():
+                    add(row['name'],'組員',project['name'],row['removed_at'],url_for('restore_member',project_id=pid,member_id=row['id']))
+    entries.sort(key=lambda e:e['stamp'],reverse=True)
+    return render_template_string(TRASH_PAGE, entries=entries, theme=theme_context(get_current_theme()))
+
+TRASH_PAGE = """<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>垃圾桶</title><style>
+body{max-width:1000px;margin:auto;padding:20px;background:var(--color-bg);color:var(--color-text)}
+article{background:var(--color-surface);border:1px solid var(--color-border);border-radius:12px;padding:14px;margin:10px 0;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap} h2{font-size:1.1rem;margin:0} p{margin:6px 0} button{background:var(--color-primary);color:white;border:0;border-radius:8px;padding:10px 16px;font:inherit;cursor:pointer} a{color:var(--color-text)}
+</style></head><body style="--color-bg: {{theme.bg}};--color-surface: {{theme.surface}};--color-text: {{theme.text}};--color-border: {{theme.border}};--color-primary: {{theme.primary}}"><h1>垃圾桶</h1><p>刪除後72小時內可復原。僅顯示你有權復原的項目。</p><a href="{{url_for('personal_dashboard')}}">回到個人總覽</a>{% for item in entries %}<article><div><h2>{{item.title}}</h2><p>{{item.kind}} · {{item.scope}}</p><p>剩餘 {{item.remaining}}</p></div><form method="post" action="{{item.action}}"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button type="submit">復原</button></form></article>{% else %}<p>目前沒有可復原的項目。</p>{% endfor %}</body></html>"""
+
+
+@app.post('/projects/<int:project_id>/calendar/events/<int:item_id>/restore')
+@login_required
+def restore_team_event(project_id,item_id):
+    cutoff=(datetime.now(timezone.utc)-timedelta(hours=72)).isoformat()
+    with closing(connect_db()) as db, db:
+        lock_member_changes(db,project_id)
+        membership=require_project_membership(db,project_id)
+        row=db.execute('SELECT id,created_by FROM calendar_events WHERE id=? AND project_id=? AND deleted_at>?',(item_id,project_id,cutoff)).fetchone()
+        if row is None: abort(404)
+        if not calendar_can_manage_event(db,project_id,membership,row): abort(403)
+        db.execute('UPDATE calendar_events SET deleted_at=NULL WHERE id=? AND project_id=?',(item_id,project_id))
+    flash('行程已復原。','success')
+    return redirect(url_for('trash_page'))
+
+@app.post('/meetings/<int:meeting_id>/trash/<action>')
+@login_required
+def meeting_trash_action(meeting_id,action):
+    now=datetime.now(timezone.utc)
+    with closing(connect_db()) as db, db:
+        row=db.execute('SELECT project_id,organizer_id FROM meetings WHERE id=?',(meeting_id,)).fetchone()
+        if row is None: abort(404)
+        pid=row['project_id']; lock_member_changes(db,pid)
+        membership=require_project_membership(db,pid)
+        if membership['role']!='owner' and membership['member_id']!=row['organizer_id']: abort(403)
+        if action=='delete':
+            result=db.execute('UPDATE meetings SET deleted_at=? WHERE id=? AND deleted_at IS NULL',(now.isoformat(),meeting_id))
+        elif action=='restore':
+            result=db.execute('UPDATE meetings SET deleted_at=NULL WHERE id=? AND deleted_at>?',(meeting_id,(now-timedelta(hours=72)).isoformat()))
+        else: abort(404)
+        if result.rowcount!=1: abort(404)
+    if action=='delete': session['relay_undo'] = url_for('meeting_trash_action',meeting_id=meeting_id,action='restore')
+    flash('會議已刪除，可至垃圾桶復原。' if action=='delete' else '會議已復原。','success')
+    return redirect(url_for('project_meetings_page',project_id=pid) if action=='delete' else url_for('trash_page'))
+
+
+def relay_countdown(value, ended=False):
+    target=datetime.fromisoformat(value)
+    now=datetime.now(timezone(timedelta(hours=8)))
+    if target.tzinfo is None: target=target.replace(tzinfo=now.tzinfo)
+    seconds=(target-now).total_seconds()
+    if seconds<0: return '已開始／已過時間' if ended else '已逾期'
+    minutes=int(seconds//60); hours=minutes//60
+    prefix='6小時內｜' if hours<6 else '24小時內｜' if hours<24 else '3日內｜' if hours<72 else ''
+    return prefix+f'剩餘 {hours//24}天 {hours%24}小時 {minutes%60}分'
+
+
+def load_dashboard_extras(db,uid):
+    groups={label:[] for label in ('待回覆','已回覆','待定案','已定案')}
+    rows=db.execute("""SELECT m.id,m.title,m.status,m.organizer_id,m.finalized_slot_id,m.vote_deadline,p.id AS pid,p.name,pm.member_id
+        FROM project_memberships pm JOIN projects p ON p.id=pm.project_id JOIN meetings m ON m.project_id=p.id
+        WHERE pm.user_id=? AND p.deleted_at IS NULL AND m.deleted_at IS NULL AND (m.organizer_id=pm.member_id OR EXISTS
+        (SELECT 1 FROM meeting_participants mp WHERE mp.meeting_id=m.id AND mp.member_id=pm.member_id)) ORDER BY m.id DESC""",(uid,)).fetchall()
+    for row in rows:
+        countdown=''
+        target=None
+        if row['status']=='已定案':
+            label='已定案'
+            slot=db.execute('SELECT starts_at FROM meeting_slots WHERE id=? AND meeting_id=?',(row['finalized_slot_id'],row['id'])).fetchone()
+            if slot:
+                target=slot['starts_at']; countdown=relay_countdown(target,True)
+        else:
+            missing=db.execute("""SELECT COUNT(*) FROM meeting_slots s WHERE s.meeting_id=? AND NOT EXISTS (SELECT 1 FROM meeting_responses r WHERE r.slot_id=s.id AND r.member_id=?)""",(row['id'],row['member_id'])).fetchone()[0]
+            participant=db.execute('SELECT 1 FROM meeting_participants WHERE meeting_id=? AND member_id=?',(row['id'],row['member_id'])).fetchone()
+            label='待回覆' if participant and missing else '待定案' if row['organizer_id']==row['member_id'] else '已回覆'
+            if row['vote_deadline']:
+                target=row['vote_deadline']; countdown='投票：'+relay_countdown(target)
+        groups[label].append(dict(title=row['title'],project=row['name'],countdown=countdown,countdown_target=relay_target(target),countdown_ended=row['status']=='已定案',countdown_prefix='投票：' if row['status']!='已定案' else '',link=url_for('project_meetings_page',project_id=row['pid'],_anchor='meeting-'+str(row['id']))))
+    today=datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    private=[]
+    for row in db.execute("SELECT id,title,kind,event_date,event_time FROM personal_calendar_items WHERE user_id=? AND deleted_at IS NULL AND ((kind='todo' AND completed=0) OR (kind='schedule' AND event_date>=?)) ORDER BY event_date,event_time,id",(uid,today)).fetchall():
+        private.append(dict(title=row['title'],event_date=row['event_date'],event_time=row['event_time'],countdown_target=relay_target(row['event_date']+'T'+(row['event_time'] or '23:59:59')),countdown_ended=row['kind']=='schedule',countdown=relay_countdown(row['event_date']+'T'+(row['event_time'] or '23:59:59'),row['kind']=='schedule'),link=url_for('personal_calendar',month=row['event_date'][:7],day=row['event_date'],_anchor='personal-item-'+row['kind']+'-'+str(row['id']))))
+    return [dict(label=k,items=v) for k,v in groups.items()],private
+
+
+def relay_target(value):
+    if not value: return ''
+    target=datetime.fromisoformat(value)
+    if target.tzinfo is None: target=target.replace(tzinfo=timezone(timedelta(hours=8)))
+    return target.isoformat()
+
+RELAY_PHASE4C = """<style id="relay-phase4c">
+.relay-extras{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:12px}
+.relay-extra h3{font-size:.95rem;margin:10px 0 4px}.relay-extra ul:empty{display:none}
+.relay-workspace :is(.toolbar,.dashboard-actions,.page-actions,.project-nav){align-items:center;gap:8px;flex-wrap:wrap}
+.relay-workspace :is(.toolbar,.dashboard-actions,.page-actions,.project-nav) :is(a,button){min-height:40px;height:auto;box-sizing:border-box;padding:8px 12px;flex:0 1 auto}
+.relay-workspace .toolbar nav{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.relay-workspace :is(.dashboard-card,.task-card,.project-card){min-width:0;overflow-wrap:anywhere}
+.relay-workspace :is(h1,h2){line-height:1.3}.relay-workspace h1{font-size:clamp(1.5rem,3vw,2rem)}
+body[style*="--color-bg: #121517"] :is(.dashboard-card,.project-card,.task-card,.pc-panel,.day-details){color:#f4f6f5;background:#20252a}
+body[style*="--color-bg: #121517"] .dashboard-count{color:#f4f6f5!important}
+body[style*="--color-bg: #121517"] .relay-global-nav a[aria-current]{background:#414a50;color:#fff}
+[data-relay-countdown]{font-variant-numeric:tabular-nums} [data-relay-countdown][data-urgent="1"]{font-weight:700}
+@media(min-width:1050px){.relay-global-nav{max-height:calc(100dvh - 32px);overflow:auto}.relay-global-nav::before{content:'小組接力';font-weight:700;padding:10px 12px}.dashboard-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dashboard-card[data-dashboard-card="tasks"],.dashboard-card[data-dashboard-card="schedule"]{grid-column:auto}}
+@media(max-width:699px){.relay-extras{grid-template-columns:1fr}.relay-workspace .toolbar{display:flex;flex-wrap:wrap;align-items:center}.relay-workspace .toolbar nav{width:100%;display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}.relay-workspace .toolbar nav a{padding:8px 3px;text-align:center;font-size:.85rem;min-width:0}.relay-workspace .month-nav{display:flex;align-items:center;justify-content:space-between;gap:6px}.relay-workspace .month-nav a{padding:8px;font-size:.85rem}.relay-workspace .calendar-table td{height:46px;min-height:0}.relay-workspace .calendar-table{table-layout:fixed;width:100%}.relay-workspace .calendar-filter{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.relay-workspace .calendar-filter select{width:auto;max-width:100%}.relay-workspace .dashboard-actions{display:flex;flex-wrap:wrap}.relay-workspace .dashboard-actions a,.relay-workspace .dashboard-actions button{width:auto}.relay-global-nav a{min-height:44px;display:flex;align-items:center;justify-content:center}.relay-workspace .pc-row{scroll-margin-bottom:90px}}
+</style>"""
+RELAY_LIVE_SCRIPT = """<script id="relay-live-countdown">
+(()=>{function update(){const now=Date.now();document.querySelectorAll('[data-relay-countdown]').forEach(el=>{if(!el.dataset.relayCountdown)return;const target=Date.parse(el.dataset.relayCountdown);if(!Number.isFinite(target))return;const delta=target-now;const prefix=el.dataset.prefix||'';if(delta<0){el.textContent=prefix+(el.dataset.ended==='1'?'已開始／已過時間':'已逾期');el.dataset.urgent='1';return;}const m=Math.floor(delta/60000),h=Math.floor(m/60);el.dataset.urgent=h<6?'1':'0';el.textContent=prefix+(h<6?'6小時內｜':h<24?'24小時內｜':h<72?'3日內｜':'')+'剩餘 '+Math.floor(h/24)+'天 '+h%24+'小時 '+m%60+'分';});}update();setInterval(update,15000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)update();});})();
+</script>"""
+
+
+PWA_HEAD = '<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#2457a6"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="apple-touch-icon" href="/static/pwa/icon-192.png">'
+PWA_SCRIPT = "<script>(()=>{const box=document.createElement('div');box.setAttribute('role','status');box.style.cssText='position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:9999;background:#263342;color:white;padding:10px;border-radius:8px;max-width:90%;display:none';document.body.append(box);function network(){box.textContent=navigator.onLine?'':'目前離線，請勿重複送出表單。';box.style.display=navigator.onLine?'none':'block';}addEventListener('online',network);addEventListener('offline',network);network();if(!('serviceWorker' in navigator))return;let refreshing=false;let hadController=!!navigator.serviceWorker.controller;navigator.serviceWorker.addEventListener('controllerchange',()=>{if(hadController&&!refreshing){refreshing=true;location.reload();}hadController=true;});navigator.serviceWorker.register('/service-worker.js').then(reg=>{function offer(){if(!reg.waiting||!navigator.serviceWorker.controller)return;const b=document.createElement('button');b.type='button';b.textContent='新版已就緒，儲存工作後點此更新';b.style.cssText='position:fixed;right:12px;top:55px;z-index:9998;padding:10px;background:#2457a6;color:white;border:0;border-radius:8px';b.onclick=()=>reg.waiting&&reg.waiting.postMessage('ACTIVATE_UPDATE');document.body.append(b);}offer();reg.addEventListener('updatefound',()=>{const w=reg.installing;if(w)w.addEventListener('statechange',()=>{if(w.state==='installed')offer();});});}).catch(()=>{});})();</script>"
+PWA_WORKER = 'const CACHE = \'relay-public-v1\';\nconst ASSETS = [\'/static/pwa/icon-192.png\',\'/static/pwa/icon-512.png\'];\nself.addEventListener(\'install\', e => {e.waitUntil(caches.open(CACHE).then(c=>c.addAll(ASSETS)));});\nself.addEventListener(\'activate\', e => {e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith(\'relay-public-\')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});\nself.addEventListener(\'message\', e=>{if(e.data===\'ACTIVATE_UPDATE\') self.skipWaiting();});\nself.addEventListener(\'fetch\', e=>{const u=new URL(e.request.url);if(e.request.method!==\'GET\'||u.origin!==self.location.origin)return;\nif(ASSETS.includes(u.pathname)&&!u.search){e.respondWith(caches.open(CACHE).then(c=>c.match(e.request).then(r=>r||fetch(e.request))));return;}\nif(e.request.mode===\'navigate\'){e.respondWith(fetch(e.request,{cache:\'no-store\'}).catch(()=>new Response(\'<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小組接力｜離線</title><body style="font:18px system-ui;padding:24px"><h1>目前無法連線</h1><p>請確認網路後重新整理。私人資料不會儲存在離線快取。</p><a href="/">返回首頁</a></body></html>\',{status:503,headers:{\'Content-Type\':\'text/html; charset=utf-8\',\'Cache-Control\':\'no-store\'}})));}});'
+PWA_MANIFEST = {'id': '/', 'name': '小組接力', 'short_name': '小組接力', 'lang': 'zh-Hant', 'start_url': '/', 'scope': '/', 'display': 'standalone', 'background_color': '#ffffff', 'theme_color': '#2457a6', 'icons': [{'src': '/static/pwa/icon-192.png', 'sizes': '192x192', 'type': 'image/png', 'purpose': 'any maskable'}, {'src': '/static/pwa/icon-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'any maskable'}]}
+@app.get('/manifest.webmanifest')
+def pwa_manifest():
+    return Response(json.dumps(PWA_MANIFEST, ensure_ascii=False), mimetype='application/manifest+json', headers={'Cache-Control':'no-cache'})
+
+@app.get('/service-worker.js')
+def pwa_worker():
+    return Response(PWA_WORKER, mimetype='application/javascript', headers={'Cache-Control':'no-cache','Service-Worker-Allowed':'/'})

@@ -13,6 +13,52 @@ from werkzeug.security import generate_password_hash
 
 
 class AuthAccessTests(unittest.TestCase):
+    def test_phase8_password_reset_revokes_sessions(self):
+        from unittest.mock import patch
+        from urllib.parse import urlsplit
+        owner = self.module.app.test_client()
+        other = self.module.app.test_client()
+        recovery = self.module.app.test_client()
+        username = 'phase8-recovery'
+        old = 'correct-horse-battery-' + username
+        new = 'new-password-phase8-test'
+        email = 'phase8@example.test'
+        self.assertEqual(self.register(owner, username).status_code, 200)
+        def login(client, password):
+            return client.post('/login', data={'csrf_token': self.csrf_token(client, '/login'), 'username': username, 'password': password})
+        self.assertEqual(login(other, old).status_code, 302)
+        with patch.dict(os.environ, {'PUBLIC_BASE_URL':'https://example.test'}), patch.object(self.module, 'send_recovery_mail') as mail:
+            owner.post('/account/email', data={'csrf_token': self.csrf_token(owner, '/account/email'), 'email':email, 'current_password':old})
+            verify = urlsplit(mail.call_args.args[2]).path
+            owner.post(verify, data={'csrf_token':self.csrf_token(owner, verify)})
+            with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
+                self.assertEqual(db.execute('SELECT verified_email FROM users WHERE username=?',(username,)).fetchone()[0],email)
+                db.execute('DELETE FROM recovery_limits')
+            recovery.post('/recover/password',data={'csrf_token':self.csrf_token(recovery,'/recover/password'),'email':email})
+            reset = urlsplit(mail.call_args.args[2]).path
+            recovery.post(reset,data={'csrf_token':self.csrf_token(recovery,reset),'password':new})
+            self.assertEqual(owner.get('/dashboard').status_code,302)
+            self.assertEqual(other.get('/dashboard').status_code,302)
+            recovery.post(reset,data={'csrf_token':self.csrf_token(recovery,reset),'password':'another-password-phase8'})
+            self.assertEqual(login(other,old).status_code,400)
+            self.assertEqual(login(other,new).status_code,302)
+
+    def test_phase7_pwa_routes(self):
+        with self.module.app.test_client() as client:
+            manifest = client.get('/manifest.webmanifest')
+            self.assertEqual(manifest.status_code, 200)
+            import json
+            data = json.loads(manifest.get_data(as_text=True))
+            self.assertEqual(data['display'], 'standalone')
+            self.assertEqual(data['scope'], '/')
+            worker = client.get('/service-worker.js')
+            self.assertEqual(worker.status_code, 200)
+            self.assertEqual(worker.headers['Service-Worker-Allowed'], '/')
+            self.assertIn('no-store', worker.get_data(as_text=True))
+            home = client.get('/')
+            self.assertIn('/manifest.webmanifest', home.get_data(as_text=True))
+            self.assertIn('no-store', home.headers['Cache-Control'])
+
     @classmethod
     def setUpClass(cls):
         cls.temp_dir = tempfile.TemporaryDirectory(prefix="group-relay-auth-")
@@ -142,6 +188,111 @@ class AuthAccessTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         project_path = response.headers["Location"]
         return project_path, int(project_path.rsplit("/", 1)[1])
+
+    def test_phase3d_private_calendar(self):
+        owner = self.module.app.test_client()
+        other = self.module.app.test_client()
+        self.assertEqual(self.register(owner, "phase3d-owner").status_code, 200)
+        self.assertEqual(self.register(other, "phase3d-other").status_code, 200)
+        day = (date.today() + timedelta(days=2)).isoformat()
+        path = "/calendar?month=" + day[:7] + "&day=" + day
+        response = owner.post("/calendar", data={"csrf_token": self.csrf_token(owner,path), "kind":"todo", "title":"Private phase3d", "event_date":day})
+        self.assertEqual(response.status_code,302)
+        self.assertIn("Private phase3d",owner.get(path).get_data(as_text=True))
+        self.assertNotIn("Private phase3d",other.get(path).get_data(as_text=True))
+        self.assertIn("Private phase3d",owner.get("/dashboard").get_data(as_text=True))
+        self.assertNotIn("Private phase3d",other.get("/dashboard").get_data(as_text=True))
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            item_id=db.execute("SELECT id FROM personal_calendar_items WHERE title='Private phase3d'").fetchone()[0]
+        self.assertIn(f"#personal-item-todo-{item_id}", owner.get("/dashboard").get_data(as_text=True))
+        def action(client, name):
+            return client.post(f"/calendar/items/{item_id}/{name}",data={"csrf_token":self.csrf_token(client,path)})
+        self.assertEqual(action(other,"delete").status_code,404)
+        self.assertEqual(action(owner,"toggle").status_code,302)
+        self.assertEqual(action(owner,"delete").status_code,302)
+        self.assertIn("Private phase3d",owner.get("/trash").get_data(as_text=True))
+        self.assertNotIn("Private phase3d",other.get("/trash").get_data(as_text=True))
+        self.assertEqual(action(owner,"restore").status_code,302)
+        self.assertNotIn("Private phase3d",owner.get("/trash").get_data(as_text=True))
+
+    def test_phase3c_task_progress(self):
+        client = self.module.app.test_client()
+        self.assertEqual(self.register(client, "phase3c-owner").status_code, 200)
+        path, pid = self.create_project(client, "Progress", ["Owner"])
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
+            mid = db.execute("SELECT id FROM members WHERE project_id=?", (pid,)).fetchone()[0]
+            tid = db.execute("INSERT INTO tasks(project_id,title,due_date,status,owner_id) VALUES (?, 'Progress task', '2027-01-01','進行中',?)", (pid,mid)).lastrowid
+        def update(percent, state="正常進行", note=""):
+            return client.post(f"/tasks/{tid}/progress", data={"csrf_token":self.csrf_token(client,path), "progress_percent":percent,"work_state":state,"progress_note":note})
+        self.assertEqual(update(101).status_code, 400)
+        self.assertEqual(update(50,"遇到阻礙").status_code, 400)
+        self.assertEqual(update(50,"遇到阻礙","Waiting for files").status_code, 302)
+        self.assertEqual(update(100).status_code, 302)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            self.assertEqual(db.execute("SELECT progress_percent,status FROM tasks WHERE id=?",(tid,)).fetchone(),(100,"進行中"))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM task_progress_history WHERE task_id=?",(tid,)).fetchone()[0],2)
+        self.assertEqual(client.get(path+"/tasks").status_code,200)
+
+    def test_phase5b_project_trash(self):
+        owner = self.module.app.test_client()
+        guest = self.module.app.test_client()
+        self.register(owner, "phase5b-owner")
+        self.register(guest, "phase5b-guest")
+        path, pid = self.create_project(owner, "Phase5B unique project", ["Owner", "Guest"])
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
+            mid = db.execute("SELECT id FROM members WHERE project_id=? AND name='Guest'", (pid,)).fetchone()[0]
+            uid = db.execute("SELECT id FROM users WHERE username='phase5b-guest'").fetchone()[0]
+            db.execute("INSERT INTO project_memberships(project_id,user_id,member_id,role) VALUES (?,?,?,'member')", (pid,uid,mid))
+            tid = db.execute("INSERT INTO tasks(project_id,title,due_date) VALUES (?, 'Phase5B task', '2027-01-01')", (pid,)).lastrowid
+        ot = self.csrf_token(owner,path)
+        gt = self.csrf_token(guest,path)
+        self.assertEqual(guest.post(path+'/trash/delete',data={'csrf_token':gt}).status_code,403)
+        self.assertEqual(owner.post(path+'/trash/delete',data={'csrf_token':ot}).status_code,302)
+        for client in (owner,guest):
+            for suffix in ('','/tasks','/calendar','/meetings'):
+                self.assertEqual(client.get(path+suffix).status_code,404)
+            self.assertNotIn('Phase5B unique project',client.get('/dashboard').get_data(as_text=True))
+        self.assertEqual(guest.post(f'/tasks/{tid}/claim',data={'csrf_token':gt}).status_code,404)
+        self.assertNotIn('Phase5B unique project',guest.get('/trash').get_data(as_text=True))
+        self.assertIn('Phase5B unique project',owner.get('/trash').get_data(as_text=True))
+        self.assertEqual(guest.post(path+'/trash/restore',data={'csrf_token':gt}).status_code,403)
+        self.assertEqual(owner.post(path+'/trash/restore',data={'csrf_token':ot}).status_code,302)
+        self.assertEqual(guest.get(path).status_code,200)
+        self.assertIn('Phase5B task',owner.get(path+'/tasks').get_data(as_text=True))
+        self.assertEqual(owner.post(path+'/trash/delete',data={'csrf_token':ot}).status_code,302)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
+            db.execute("UPDATE projects SET deleted_at='2000-01-01T00:00:00+00:00' WHERE id=?",(pid,))
+        self.assertEqual(owner.post(path+'/trash/restore',data={'csrf_token':ot}).status_code,404)
+
+    def test_phase3b_member_lifecycle(self):
+        owner = self.module.app.test_client()
+        guest = self.module.app.test_client()
+        self.assertEqual(self.register(owner, "phase3b-owner").status_code, 200)
+        self.assertEqual(self.register(guest, "phase3b-guest").status_code, 200)
+        path, pid = self.create_project(owner, "Member lifecycle", ["Owner"])
+        def post(client, suffix, data=None):
+            return client.post(path + suffix, data={"csrf_token": self.csrf_token(client, path), **(data or {})})
+        self.assertEqual(post(owner, "/members", {"name":"New member","group":"Design","skills":"Photo"}).status_code, 302)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
+            mid = db.execute("SELECT id FROM members WHERE project_id=? AND name='New member'", (pid,)).fetchone()[0]
+            oid = db.execute("SELECT id FROM members WHERE project_id=? AND name='Owner'", (pid,)).fetchone()[0]
+            uid = db.execute("SELECT id FROM users WHERE username='phase3b-guest'").fetchone()[0]
+            db.execute("INSERT INTO project_memberships(project_id,user_id,member_id,role) VALUES (?,?,?,'member')", (pid,uid,mid))
+            db.execute("INSERT INTO tasks(project_id,title,due_date,status,owner_id) VALUES (?, 'Assigned', '2027-01-01','進行中',?)", (pid,mid))
+        self.assertEqual(post(guest, f"/members/{mid}/remove").status_code, 403)
+        self.assertEqual(post(owner, f"/members/{oid}/remove").status_code, 403)
+        self.assertEqual(post(owner, f"/members/{mid}/edit", {"name":"Edited"}).status_code, 302)
+        self.assertEqual(post(owner, f"/members/{mid}/remove").status_code, 302)
+        self.assertEqual(guest.get(path).status_code, 404)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            task_id, assigned, status = db.execute("SELECT id,owner_id,status FROM tasks WHERE project_id=?", (pid,)).fetchone()
+            self.assertIsNone(assigned)
+            self.assertEqual(status, "待認領")
+        self.assertEqual(post(owner, "/members/assign-task", {"task_id":task_id,"member_id":oid}).status_code, 302)
+        self.assertEqual(post(owner, f"/members/{mid}/restore").status_code, 302)
+        self.assertEqual(guest.get(path).status_code, 200)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            self.assertEqual(db.execute("SELECT owner_id FROM tasks WHERE id=?", (task_id,)).fetchone()[0], oid)
 
     def test_phase2b_home_logout_and_duplicate_project(self):
         client = self.module.app.test_client()
@@ -405,12 +556,9 @@ class AuthAccessTests(unittest.TestCase):
         )
         self.assertEqual(delete_schedule.status_code, 302)
         with closing(sqlite3.connect(self.module.DB_PATH)) as db:
-            self.assertIsNone(
-                db.execute(
-                    "SELECT id FROM calendar_events WHERE id = ?",
-                    (schedule_id,),
-                ).fetchone()
-            )
+            deleted = db.execute("SELECT deleted_at FROM calendar_events WHERE id = ?", (schedule_id,)).fetchone()
+        self.assertIsNotNone(deleted)
+        self.assertIsNotNone(deleted[0])
 
     def test_invitation_and_project_access_boundaries(self):
         app = self.module.app
@@ -823,7 +971,8 @@ class AuthAccessTests(unittest.TestCase):
         self.assertIn("Team meeting", calendar_html)
         self.assertIn("calendar-day-link", calendar_html)
         self.assertIn("calendar-mobile-count", calendar_html)
-        self.assertIn("＋1 項", calendar_html)
+        self.assertIn('<span class="relay-dot" data-kind="task"></span>', calendar_html)
+        self.assertIn('<span class="relay-dot" data-kind="meeting"></span>', calendar_html)
         self.assertIn("member_id=", calendar_html)
         self.assertEqual(
             alice.get(f"{project_path}/calendar.ics").status_code, 404

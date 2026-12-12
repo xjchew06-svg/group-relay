@@ -123,3 +123,43 @@ CREATE TABLE IF NOT EXISTS operation_receipts (
     created_at TEXT NOT NULL,
     PRIMARY KEY (user_id, route, token)
 );
+
+ALTER TABLE members ADD COLUMN IF NOT EXISTS removed_at TEXT;
+ALTER TABLE members ADD COLUMN IF NOT EXISTS removed_user_id BIGINT;
+ALTER TABLE members ADD COLUMN IF NOT EXISTS removal_history TEXT;
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress_percent INTEGER NOT NULL DEFAULT 0 CHECK (progress_percent BETWEEN 0 AND 100);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS work_state TEXT NOT NULL DEFAULT '正常進行';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress_done TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress_next TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress_updated_at TEXT;
+CREATE TABLE IF NOT EXISTS task_progress_history (
+ id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ task_id BIGINT NOT NULL REFERENCES tasks(id), member_id BIGINT NOT NULL REFERENCES members(id),
+ progress_percent INTEGER NOT NULL, work_state TEXT NOT NULL, progress_done TEXT NOT NULL,
+ progress_next TEXT NOT NULL, progress_note TEXT NOT NULL, created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS personal_calendar_items (
+ id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL CHECK(kind IN ('todo','schedule')), title TEXT NOT NULL,
+ event_date TEXT NOT NULL, event_time TEXT, completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1)), deleted_at TEXT
+);
+
+ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS deleted_at TEXT;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS deleted_at TEXT;
+
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS vote_deadline TEXT;
+
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS deleted_at TEXT;
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS verified_email TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS users_verified_email_idx ON users(verified_email);
+CREATE TABLE IF NOT EXISTS recovery_tokens (
+ token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ purpose TEXT NOT NULL, email TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recovery_limits (scope TEXT PRIMARY KEY, next_at TEXT NOT NULL);
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0;
