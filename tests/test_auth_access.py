@@ -14,6 +14,38 @@ from werkzeug.security import generate_password_hash
 
 class AuthAccessTests(unittest.TestCase):
 
+    def test_phase82_verification_flow(self):
+        from unittest.mock import patch
+        from urllib.parse import urlsplit
+        owner = self.module.app.test_client()
+        browser = self.module.app.test_client()
+        username = 'phase82-owner'
+        password = 'correct-horse-battery-' + username
+        self.register(owner, username)
+        with patch.dict(os.environ, {'PUBLIC_BASE_URL':'https://example.test'}), patch.object(self.module, 'send_recovery_mail') as mail:
+            data = {'csrf_token':self.csrf_token(owner,'/account/email'), 'email':'phase82@example.test', 'current_password':password}
+            owner.post('/account/email', data=data)
+            path = urlsplit(mail.call_args.args[2]).path
+            self.assertIn('兩分鐘', owner.post('/account/email',data=data).get_data(as_text=True))
+            self.assertEqual(mail.call_count, 1)
+        self.assertEqual(browser.get(path).headers['Location'], '/login')
+        self.register(browser, 'phase82-wrong')
+        wrong = browser.get(path)
+        self.assertIn('帳號不符', wrong.get_data(as_text=True))
+        csrf = self.csrf_token(browser,path)
+        self.assertIn('操作未完成',browser.post(path,data={'csrf_token':csrf}).get_data(as_text=True))
+        self.assertEqual(browser.post(path+'/switch').status_code,400)
+        self.assertEqual(browser.post(path+'/switch',data={'csrf_token':csrf}).headers['Location'],'/login')
+        login = browser.post('/login',data={'csrf_token':self.csrf_token(browser,'/login'),'username':username,'password':password})
+        self.assertEqual(login.headers['Location'],path)
+        csrf = self.csrf_token(browser,path)
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db:
+            self.assertIsNone(db.execute('SELECT verified_email FROM users WHERE username=?',(username,)).fetchone()[0])
+        self.assertIn('電子郵件已驗證',browser.post(path,data={'csrf_token':csrf}).get_data(as_text=True))
+        self.assertIn('連結失效',browser.get(path).get_data(as_text=True))
+        self.assertIn('連結失效',browser.post(path,data={'csrf_token':csrf}).get_data(as_text=True))
+        self.assertIn('重新申請',browser.get(path).get_data(as_text=True))
+
     def test_phase8_https_recovery_csrf(self):
         import re
         from unittest.mock import patch
@@ -120,7 +152,7 @@ class AuthAccessTests(unittest.TestCase):
             recovery.post(reset,data={'csrf_token':self.csrf_token(recovery,reset),'password':new})
             self.assertEqual(owner.get('/dashboard').status_code,302)
             self.assertEqual(other.get('/dashboard').status_code,302)
-            recovery.post(reset,data={'csrf_token':self.csrf_token(recovery,reset),'password':'another-password-phase8'})
+            recovery.post(reset,data={'csrf_token':self.csrf_token(recovery,'/recover/password'),'password':'another-password-phase8'})
             self.assertEqual(login(other,old).status_code,400)
             self.assertEqual(login(other,new).status_code,302)
 

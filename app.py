@@ -224,7 +224,7 @@ def login_required(view):
 def redirect_after_login(next_url=""):
     next_url = next_url or session.pop("_next", "")
     if next_url.startswith("/") and not next_url.startswith("//"):
-        return redirect(next_url)
+        return recovery_redirect(next_url) if re.fullmatch(r"/account/email/verify/[A-Za-z0-9_-]+", next_url) else redirect(next_url)
     return redirect(url_for("personal_dashboard"))
 
 
@@ -4181,7 +4181,7 @@ def login():
     ), 400 if field_errors or form_error else 200
 
 
-RECOVERY_PAGE = """<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="strict-origin"><title>{{ title }}｜小組接力</title><style>body{font:16px system-ui;background:{{theme.bg}};color:{{theme.text}};margin:0;padding:24px}main{max-width:440px;margin:40px auto;background:{{theme.surface}};padding:24px;border:1px solid {{theme.border}};border-radius:12px}label,input,button{display:block;width:100%;box-sizing:border-box;margin:12px 0}input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid {{theme.border}}}button{background:{{theme.primary}};color:{{theme.button_text}}}a{color:{{theme.text}}}</style></head><body><main><a href="{{url_for('account_settings') if signed_in else url_for('login')}}">返回</a><h1>{{title}}</h1>{% if message %}<p role="status">{{message}}</p>{% endif %}{% if show_form %}<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">{% if email_field %}<label>電子郵件<input type="email" name="email" required maxlength="254"></label>{% endif %}{% if current_password %}<label>目前密碼<input type="password" name="current_password" required autocomplete="current-password"></label>{% endif %}{% if new_password %}<label>新密碼（12–128字元）<input type="password" name="password" required minlength="12" maxlength="128" autocomplete="new-password"></label>{% endif %}<button>確認</button></form>{% endif %}</main></body></html>"""
+RECOVERY_PAGE = """<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="strict-origin"><title>{{ title }}｜小組接力</title><style>body{font:16px system-ui;background:{{theme.bg}};color:{{theme.text}};margin:0;padding:24px}main{max-width:440px;margin:40px auto;background:{{theme.surface}};padding:24px;border:1px solid {{theme.border}};border-radius:12px}label,input,button{display:block;width:100%;box-sizing:border-box;margin:12px 0}input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid {{theme.border}}}button{background:{{theme.primary}};color:{{theme.button_text}}}a{color:{{theme.text}}}</style></head><body><main><a href="{{url_for('account_settings') if signed_in else url_for('login')}}">返回</a><h1>{{title}}</h1>{% if message %}<p role="status">{{message}}</p>{% endif %}{% if retry_url %}<p><a href="{{retry_url}}">重新申請</a></p>{% endif %}{% if switch_url %}<form method="post" action="{{switch_url}}"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button>切換帳號</button></form>{% endif %}{% if show_form %}<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">{% if email_field %}<label>電子郵件<input type="email" name="email" required maxlength="254"></label>{% endif %}{% if current_password %}<label>目前密碼<input type="password" name="current_password" required autocomplete="current-password"></label>{% endif %}{% if new_password %}<label>新密碼（12–128字元）<input type="password" name="password" required minlength="12" maxlength="128" autocomplete="new-password"></label>{% endif %}<button>確認</button></form>{% endif %}</main></body></html>"""
 
 
 def recovery_page(title, message='', show_form=True, **fields):
@@ -4249,7 +4249,7 @@ def bind_email():
             if not check_password_hash(user[1],request.form.get('current_password','')):
                 return recovery_page('電子郵件綁定','目前密碼不正確。',email_field=True,current_password=True)
             if not recovery_limit(db,'bind:'+str(uid)) or not recovery_limit(db,'email:'+email):
-                return recovery_page('電子郵件綁定','請稍後再試。',email_field=True,current_password=True)
+                return recovery_page('電子郵件綁定','請等待約兩分鐘再重新申請。',email_field=True,current_password=True)
             token=issue_recovery_token(db,uid,'verify',email)
     if request.method=='POST':
         try:
@@ -4276,12 +4276,23 @@ def recover_account(kind):
             body='你的帳號：'+user[1] if kind=='username' else recovery_link('reset_recovery_password',token)
             send_recovery_mail(email,'小組接力：'+title,body)
         except (RuntimeError,OSError): pass
-    return recovery_page(title,'若信箱已驗證且寄送服務正常，將收到通知。',show_form=False)
+    return recovery_page(title,'若信箱已驗證且寄送服務正常，將收到通知。若未收到，請等待約兩分鐘再試。',show_form=False)
 
 
 def consume_recovery(token,purpose):
     digest=hashlib.sha256(token.encode()).hexdigest()
-    if request.method=='GET':
+    retry_url = url_for('bind_email') if purpose == 'verify' else url_for('recover_account', kind='password')
+    if request.method == 'GET':
+        with closing(connect_db()) as db, db:
+            pending = db.execute('SELECT user_id FROM recovery_tokens WHERE token_hash=? AND purpose=? AND expires_at>?', (digest,purpose,recovery_now())).fetchone()
+        if not pending:
+            return recovery_page('連結失效','連結已過期或已使用，請重新申請。',show_form=False,retry_url=retry_url)
+        if purpose == 'verify':
+            if session.get('user_id') is None:
+                session['_next'] = url_for('verify_recovery_email', token=token)
+                return recovery_redirect(url_for('login'))
+            if session.get('user_id') != pending[0]:
+                return recovery_page('帳號不符','請切換至原本申請驗證的帳號。',show_form=False,switch_url=url_for('switch_recovery_account',token=token))
         return recovery_page('驗證電子郵件' if purpose=='verify' else '重設密碼',new_password=purpose=='reset')
     password=request.form.get('password','')
     if purpose=='reset' and not 12<=len(password)<=128:
@@ -4289,7 +4300,7 @@ def consume_recovery(token,purpose):
     try:
         with closing(connect_db()) as db, db:
             row=db.execute('DELETE FROM recovery_tokens WHERE token_hash=? AND purpose=? AND expires_at>? RETURNING user_id,email',(digest,purpose,recovery_now())).fetchone()
-            if not row: return recovery_page('連結失效','請重新申請。',show_form=False)
+            if not row: return recovery_page('連結失效','連結已過期或已使用，請重新申請。',show_form=False,retry_url=retry_url)
             uid,email=row[0],row[1]
             if purpose=='verify':
                 if session.get('user_id')!=uid: raise ValueError('請先登入原帳號再驗證。')
@@ -4301,9 +4312,28 @@ def consume_recovery(token,purpose):
     except IntegrityError:
         return recovery_page('驗證失敗','無法綁定此信箱。',show_form=False)
     except ValueError as exc:
-        return recovery_page('操作未完成',str(exc),show_form=False)
+        return recovery_page('操作未完成',str(exc),show_form=False,retry_url=retry_url, switch_url=url_for('switch_recovery_account',token=token) if purpose=='verify' else None)
     if purpose=='reset': session.clear()
     return recovery_page('操作成功','電子郵件已驗證。' if purpose=='verify' else '密碼已更新，請重新登入。',show_form=False)
+
+
+def recovery_redirect(destination):
+    response = redirect(destination)
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Referrer-Policy'] = 'strict-origin'
+    return response
+
+
+@app.post('/account/email/verify/<token>/switch')
+def switch_recovery_account(token):
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with closing(connect_db()) as db, db:
+        pending = db.execute('SELECT user_id FROM recovery_tokens WHERE token_hash=? AND purpose=? AND expires_at>?', (digest,'verify',recovery_now())).fetchone()
+    if not pending:
+        return recovery_page('連結失效','連結已過期或已使用，請重新申請。',show_form=False,retry_url=url_for('bind_email'))
+    session.clear()
+    session['_next'] = url_for('verify_recovery_email',token=token)
+    return recovery_redirect(url_for('login'))
 
 
 @app.route('/account/email/verify/<token>',methods=['GET','POST'])
