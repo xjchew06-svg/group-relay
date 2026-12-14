@@ -13,6 +13,87 @@ from werkzeug.security import generate_password_hash
 
 
 class AuthAccessTests(unittest.TestCase):
+
+    def test_phase8_https_recovery_csrf(self):
+        import re
+        from unittest.mock import patch
+
+        client = self.module.app.test_client()
+        origin = 'https://example.test'
+        path = '/recover/password'
+
+        page = client.get(path, base_url=origin)
+
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(
+            page.headers['Referrer-Policy'],
+            'strict-origin'
+        )
+        self.assertIn(
+            'no-store',
+            page.headers['Cache-Control']
+        )
+
+        html = page.get_data(as_text=True)
+
+        self.assertIn(
+            'content="strict-origin"',
+            html
+        )
+
+        token = re.search(
+            r'name="csrf_token" value="([^"]+)"',
+            html
+        ).group(1)
+
+        data = {
+            'csrf_token': token,
+            'email': 'https-csrf@example.test'
+        }
+
+        with patch.object(
+            self.module, 'send_recovery_mail'
+        ) as mail:
+
+            # 缺少 Referer：應拒絕
+            response = client.post(
+                path,
+                base_url=origin,
+                data=data
+            )
+            self.assertEqual(response.status_code, 400)
+
+            # 跨網站 Referer：應拒絕
+            response = client.post(
+                path,
+                base_url=origin,
+                data=data,
+                headers={
+                    'Referer': 'https://other.example/'
+                }
+            )
+            self.assertEqual(response.status_code, 400)
+
+            # 缺少 CSRF Token：應拒絕
+            response = client.post(
+                path,
+                base_url=origin,
+                data={'email': 'https-csrf@example.test'},
+                headers={'Referer': origin + '/'}
+            )
+            self.assertEqual(response.status_code, 400)
+
+            # 正確來源及 CSRF Token：應通過
+            response = client.post(
+                path,
+                base_url=origin,
+                data=data,
+                headers={'Referer': origin + '/'}
+            )
+            self.assertEqual(response.status_code, 200)
+
+            mail.assert_not_called()
+
     def test_phase8_password_reset_revokes_sessions(self):
         from unittest.mock import patch
         from urllib.parse import urlsplit
