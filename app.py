@@ -1055,6 +1055,17 @@ TASK_LIST_TEMPLATE = """
                 '已完成': 'done'
             }[task.status] }}">狀態：{{ task.status }}</span>
 
+            {% if is_project_owner or task.owner_id is none or task.owner_id == current_member_id %}
+            <div class="task-action-form">
+                <a href="{{ url_for('project_calendar', project_id=project_id, month=task.due_date[:7], day=task.due_date, edit_kind='task', edit_id=task.id) }}">編輯任務</a>
+                <form method="post" action="{{ url_for('cancel_calendar_task', project_id=project_id, task_id=task.id) }}" onsubmit="return confirm('確定取消任務？72 小時內可復原。')">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="return_to" value="tasks">
+                    <button type="submit">取消任務</button>
+                </form>
+            </div>
+            {% endif %}
+
             <div class="task-progress-summary">
                 <p>工作進度：{{ task.progress_percent }}% ｜ {{ task.work_state }}</p>
                 <progress max="100" value="{{ task.progress_percent }}" style="width:100%"></progress>
@@ -3510,6 +3521,7 @@ CALENDAR_PAGE = """
                         <td>
                             {% if calendar_date %}
                                 {{ day_link(calendar_date) }}
+                                {% if observances.get(calendar_date.strftime("%m-%d")) %}<small style="display:block;overflow-wrap:anywhere">{{ observances[calendar_date.strftime("%m-%d")] }}</small>{% endif %}
                                 {% set day_items = events_by_day.get(calendar_date.isoformat(), []) %}
                                 {% if day_items %}
                                     <ul class="calendar-items">
@@ -3547,6 +3559,7 @@ CALENDAR_PAGE = """
     {% if selected_day %}
         <section class="day-details">
             <h2>{{ selected_day.isoformat() }} 的項目</h2>
+            {% if observances.get(selected_day.strftime("%m-%d")) %}<p>節日：{{ observances[selected_day.strftime("%m-%d")] }}</p>{% endif %}
             {% set selected_items = events_by_day.get(selected_day.isoformat(), []) %}
             {% if selected_items %}
                 <ul>
@@ -3963,10 +3976,12 @@ def load_project_tasks(db, project_id, selected_member_id):
     return task_counts, tasks
 
 
-def render_task_list(tasks, active_members, current_member_id):
+def render_task_list(tasks, active_members, current_member_id, project_id, is_project_owner):
     return render_template_string(
         TASK_LIST_TEMPLATE,
         tasks=tasks,
+        project_id=project_id,
+        is_project_owner=is_project_owner,
         active_members=active_members,
         current_member_id=current_member_id,
     )
@@ -4355,7 +4370,7 @@ def logout():
 
 def format_dashboard_date(value):
     due_date = date.fromisoformat(value)
-    today = date.today()
+    today = local_today()
     relative_labels = {
         today: "今天",
         today + timedelta(days=1): "明天",
@@ -4459,7 +4474,7 @@ def load_personal_dashboard(db, user_id):
     owned_tasks.sort(key=lambda task: task["sort_key"])
     review_tasks.sort(key=lambda task: task["sort_key"])
 
-    today = date.today()
+    today = local_today()
     schedule_end = today + timedelta(days=3)
     upcoming_items = []
     deadline_rows = db.execute(
@@ -5132,6 +5147,8 @@ def project_tasks_page(project_id):
             tasks,
             context["active_members"],
             context["current_member_id"],
+            project_id,
+            context["is_project_owner"],
         ),
     )
 
@@ -5153,10 +5170,23 @@ def project_tasks_updates(project_id):
             tasks,
             context["active_members"],
             context["current_member_id"],
+            project_id,
+            context["is_project_owner"],
         ),
         completed_count=task_counts["completed"],
         total_count=task_counts["total"],
     )
+
+
+def local_today():
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
+# Fixed-date observances only; not a statutory day-off calendar.
+FIXED_OBSERVANCES = {
+    '01-01': '元旦', '02-28': '和平紀念日', '04-04': '兒童節',
+    '05-01': '勞動節', '10-10': '國慶日', '12-25': '行憲紀念日',
+}
 
 
 def parse_calendar_month(month_value):
@@ -5168,7 +5198,7 @@ def parse_calendar_month(month_value):
         if month_start.strftime("%Y-%m") != month_value:
             abort(400, description="月份格式應為 YYYY-MM。")
     else:
-        today = date.today()
+        today = local_today()
         month_start = today.replace(day=1)
         month_value = month_start.strftime("%Y-%m")
 
@@ -5515,8 +5545,8 @@ def project_calendar(project_id):
                 abort(400, description="新增日期必須在目前月份。")
         elif request.args.get("open_new") == "1":
             new_date = (
-                date.today().isoformat()
-                if date.today().strftime("%Y-%m") == month_value
+                local_today().isoformat()
+                if local_today().strftime("%Y-%m") == month_value
                 else month_start.isoformat()
             )
 
@@ -5548,7 +5578,7 @@ def project_calendar(project_id):
     next_month = month_end.strftime("%Y-%m")
 
     if selected_day is None:
-        selected_day = date.today() if date.today().strftime("%Y-%m") == month_value else month_start
+        selected_day = local_today() if local_today().strftime("%Y-%m") == month_value else month_start
     if target_item_id:
         target_event = next(
             (
@@ -5581,6 +5611,7 @@ def project_calendar(project_id):
         member_filter=selected_member_id if selected_member_id is not None else "",
         selected_day=selected_day,
         calendar_weeks=calendar_weeks,
+        observances=FIXED_OBSERVANCES,
         events_by_day=events_by_day,
         active_members=active_members,
         current_member_id=membership[0],
@@ -5849,6 +5880,8 @@ def cancel_calendar_task(project_id, task_id):
         )
 
     session["relay_undo"] = url_for("restore_calendar_task",project_id=project_id,task_id=task_id)
+    if request.form.get("return_to") == "tasks":
+        return redirect(url_for("project_tasks_page", project_id=project_id))
     return redirect_to_calendar(project_id, month, member_id, day)
 
 
@@ -6407,8 +6440,8 @@ RELAY_PHASE3D = '''<style>
 PERSONAL_CALENDAR_PAGE = '''<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>個人行事曆</title><style>
 body {background:var(--color-bg);color:var(--color-text);max-width:1000px;margin:auto;padding:18px;box-sizing:border-box} a {color:var(--color-text)} .pc-panel {background:var(--color-surface);border:1px solid var(--color-border);border-radius:12px;padding:14px;margin:12px 0} .pc-head {display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap} .pc-grid {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px;text-align:center} .pc-day {min-height:48px;padding:5px 0;text-decoration:none;border-radius:8px;display:flex;flex-direction:column;align-items:center;justify-content:center} .pc-day[aria-current] {outline:2px solid var(--color-primary);background:var(--color-accent)} .pc-row {border-bottom:1px solid var(--color-border);padding:12px 0;overflow-wrap:anywhere} .pc-row:last-child {border:0} .pc-form {display:flex;flex-wrap:wrap;gap:10px;align-items:end} .pc-form label {display:grid;gap:4px;flex:1 1 135px} input,select,button {font:inherit;max-width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--color-border);border-radius:7px;background:var(--color-surface);color:var(--color-text)} button {cursor:pointer} .pc-actions {display:flex;gap:8px;flex-wrap:wrap;margin-top:8px} .pc-actions form {margin:0} small {color:var(--color-muted)}
 </style></head><body style="--color-bg: {{ theme.bg }}; --color-surface: {{ theme.surface }}; --color-text: {{ theme.text }}; --color-muted: {{ theme.muted }}; --color-border: {{ theme.border }}; --color-primary: {{ theme.primary }}; --color-accent: {{ theme.accent }};"><header class="pc-head"><h1>個人行事曆</h1><a href="{{ url_for('personal_dashboard') }}">回到總覽</a></header>
-<section class="pc-panel"><div class="pc-head"><a href="{{ url_for('personal_calendar',month=previous) }}">‹ 上月</a><strong>{{ month }}</strong><a href="{{ url_for('personal_calendar') }}">今天</a><a href="{{ url_for('personal_calendar',month=following) }}">下月 ›</a></div><div class="pc-grid">{% for weekday in '一二三四五六日' %}<small>{{ weekday }}</small>{% endfor %}{% for day in days %}{% if day %}<a class="pc-day" href="{{ url_for('personal_calendar',month=month,day=day) }}" {% if day==selected %}aria-current="date"{% endif %}>{{ day[-2:]|int }}<span>{% for kind in ['task','todo','schedule','meeting'] %}{% if grouped.get(day,[])|selectattr('kind','equalto',kind)|list %}<i class="relay-dot" data-kind="{{ kind }}"></i>{% endif %}{% endfor %}</span></a>{% else %}<span></span>{% endif %}{% endfor %}</div><small>藍：任務　綠：待辦　紫：行程　橙：會議</small></section>
-<section class="pc-panel"><h2>{{ selected }} 的項目</h2>{% for item in grouped.get(selected,[]) %}<article class="pc-row" id="personal-item-{{ item.kind }}-{{ item.id }}"><i class="relay-dot" data-kind="{{ item.kind }}"></i>{% if item.completed %}<s>{{ item.title }}</s>{% else %}<strong>{{ item.title }}</strong>{% endif %} <small>{{ item.time_text }} · {{ item.source }}</small>{% if item.link %}<p><a href="{{ item.link }}">查看原始項目 ›</a></p>{% else %}<div class="pc-actions"><a href="{{ url_for('personal_calendar',month=month,day=selected,edit=item.id) }}">編輯</a>{% for action,label in [('toggle','取消完成' if item.completed else '完成'),('delete','刪除')] %}{% if action!='toggle' or item.kind=='todo' %}<form method="post" action="{{ url_for('personal_calendar_action',item_id=item.id,action=action) }}" {% if action=='delete' %}onsubmit="return confirm('確定刪除？')"{% endif %}><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>{{ label }}</button></form>{% endif %}{% endfor %}</div>{% endif %}</article>{% else %}<p>當天沒有項目。</p>{% endfor %}</section>
+<section class="pc-panel"><div class="pc-head"><a href="{{ url_for('personal_calendar',month=previous) }}">‹ 上月</a><strong>{{ month }}</strong><a href="{{ url_for('personal_calendar') }}">今天</a><a href="{{ url_for('personal_calendar',month=following) }}">下月 ›</a></div><div class="pc-grid">{% for weekday in '一二三四五六日' %}<small>{{ weekday }}</small>{% endfor %}{% for day in days %}{% if day %}<a class="pc-day" href="{{ url_for('personal_calendar',month=month,day=day) }}" {% if day==selected %}aria-current="date"{% endif %}>{{ day[-2:]|int }}{% if observances.get(day[5:]) %}<small style="display:block;overflow-wrap:anywhere">{{ observances[day[5:]] }}</small>{% endif %}<span>{% for kind in ['task','todo','schedule','meeting'] %}{% if grouped.get(day,[])|selectattr('kind','equalto',kind)|list %}<i class="relay-dot" data-kind="{{ kind }}"></i>{% endif %}{% endfor %}</span></a>{% else %}<span></span>{% endif %}{% endfor %}</div><small>藍：任務　綠：待辦　紫：行程　橙：會議</small></section>
+<section class="pc-panel"><h2>{{ selected }} 的項目</h2>{% if observances.get(selected[5:]) %}<p>節日：{{ observances[selected[5:]] }}</p>{% endif %}{% for item in grouped.get(selected,[]) %}<article class="pc-row" id="personal-item-{{ item.kind }}-{{ item.id }}"><i class="relay-dot" data-kind="{{ item.kind }}"></i>{% if item.completed %}<s>{{ item.title }}</s>{% else %}<strong>{{ item.title }}</strong>{% endif %} <small>{{ item.time_text }} · {{ item.source }}</small>{% if item.link %}<p><a href="{{ item.link }}">查看原始項目 ›</a></p>{% else %}<div class="pc-actions"><a href="{{ url_for('personal_calendar',month=month,day=selected,edit=item.id) }}">編輯</a>{% for action,label in [('toggle','取消完成' if item.completed else '完成'),('delete','刪除')] %}{% if action!='toggle' or item.kind=='todo' %}<form method="post" action="{{ url_for('personal_calendar_action',item_id=item.id,action=action) }}" {% if action=='delete' %}onsubmit="return confirm('確定刪除？')"{% endif %}><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>{{ label }}</button></form>{% endif %}{% endfor %}</div>{% endif %}</article>{% else %}<p>當天沒有項目。</p>{% endfor %}</section>
 <section class="pc-panel"><h2>{{ '編輯私人項目' if editing else '新增私人項目' }}</h2><form method="post" class="pc-form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="edit_id" value="{{ editing.id if editing else '' }}"><label>類型<select name="kind"><option value="todo">待辦</option><option value="schedule" {% if editing and editing.kind=='schedule' %}selected{% endif %}>行程</option></select></label><label>名稱<input name="title" maxlength="100" required value="{{ editing.title if editing else '' }}"></label><label>日期<input type="date" name="event_date" required value="{{ editing.event_date if editing else selected }}"></label><label>時間（選填）<input type="time" name="event_time" value="{{ editing.event_time or '' if editing else '' }}"></label><label><span>過去時間確認</span><span><input type="checkbox" name="confirm_past" value="1"> 確認使用過去時間</span></label><button>儲存</button></form><small>未填時間為全天；私人項目只有自己能查看。</small></section>
 {% if deleted %}<section class="pc-panel"><h2>最近刪除（72小時內）</h2>{% for item in deleted %}<form method="post" action="{{ url_for('personal_calendar_action',item_id=item.id,action='restore') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{{ item.title }} <button>復原</button></form>{% endfor %}</section>{% endif %}</body></html>'''
 
@@ -6434,7 +6467,7 @@ def personal_calendar():
                     db.execute('INSERT INTO personal_calendar_items(user_id,kind,title,event_date,event_time) VALUES (?,?,?,?,?)',(uid,kind,title,day,time))
             return redirect(url_for('personal_calendar',month=day[:7],day=day))
         month,start,end = parse_calendar_month(request.args.get('month',''))
-        selected = request.args.get('day') or (date.today().isoformat() if date.today().strftime('%Y-%m')==month else start.isoformat())
+        selected = request.args.get('day') or (local_today().isoformat() if local_today().strftime('%Y-%m')==month else start.isoformat())
         selected = parse_calendar_item_date(selected)
         if selected[:7]!=month: abort(400)
         grouped = {}
@@ -6454,7 +6487,7 @@ def personal_calendar():
         cutoff=(datetime.now(timezone.utc)-timedelta(hours=72)).isoformat()
         deleted=db.execute('SELECT id,title FROM personal_calendar_items WHERE user_id=? AND deleted_at>? ORDER BY deleted_at DESC',(uid,cutoff)).fetchall()
     days=[date(start.year,start.month,d).isoformat() if d else None for week in calendar.monthcalendar(start.year,start.month) for d in week]
-    return render_template_string(PERSONAL_CALENDAR_PAGE,theme=theme_context(get_current_theme()),month=month,selected=selected,days=days,grouped=grouped,editing=editing,deleted=deleted,previous=(start-timedelta(days=1)).strftime('%Y-%m'),following=end.strftime('%Y-%m'))
+    return render_template_string(PERSONAL_CALENDAR_PAGE,theme=theme_context(get_current_theme()),month=month,selected=selected,days=days,observances=FIXED_OBSERVANCES,grouped=grouped,editing=editing,deleted=deleted,previous=(start-timedelta(days=1)).strftime('%Y-%m'),following=end.strftime('%Y-%m'))
 
 @app.post('/calendar/items/<int:item_id>/<action>')
 @login_required

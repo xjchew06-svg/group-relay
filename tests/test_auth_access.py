@@ -46,6 +46,25 @@ class AuthAccessTests(unittest.TestCase):
         self.assertIn('連結失效',browser.post(path,data={'csrf_token':csrf}).get_data(as_text=True))
         self.assertIn('重新申請',browser.get(path).get_data(as_text=True))
 
+    def test_phase9_task_actions(self):
+        owner = self.module.app.test_client()
+        self.register(owner, "phase9-owner")
+        path, pid = self.create_project(owner, "Phase9 actions", ["Owner"])
+        with closing(sqlite3.connect(self.module.DB_PATH)) as db, db:
+            tid = db.execute("INSERT INTO tasks(project_id,title,due_date) VALUES (?, 'Phase9 task', '2027-01-01')", (pid,)).lastrowid
+        page = path + "/tasks"
+        html = owner.get(page).get_data(as_text=True)
+        self.assertIn("編輯任務", html)
+        self.assertIn("取消任務", html)
+        self.assertIn("edit_id=" + str(tid), html)
+        cancel = path + f"/calendar/tasks/{tid}/cancel"
+        response = owner.post(cancel, data={"csrf_token": self.csrf_token(owner, page), "return_to": "tasks"})
+        self.assertEqual(response.headers["Location"], page)
+        self.assertNotIn("Phase9 task", owner.get(page).get_data(as_text=True))
+        restore = path + f"/calendar/tasks/{tid}/restore"
+        self.assertEqual(owner.post(restore, data={"csrf_token": self.csrf_token(owner, page)}).status_code, 302)
+        self.assertIn("Phase9 task", owner.get(page).get_data(as_text=True))
+
     def test_phase8_https_recovery_csrf(self):
         import re
         from unittest.mock import patch
