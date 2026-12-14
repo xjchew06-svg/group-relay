@@ -3795,39 +3795,48 @@ def load_meeting_views(db, project_id):
         (project_id,),
     ).fetchall()
 
+    if not meeting_rows:
+        return [], []
+
+    participants_by_meeting = {}
+    for row in db.execute("""
+        SELECT mp.meeting_id, members.id, members.name
+        FROM meeting_participants mp
+        JOIN meetings ON meetings.id = mp.meeting_id
+        JOIN members ON members.id = mp.member_id
+        WHERE meetings.project_id = ? AND meetings.deleted_at IS NULL
+          AND (members.removed_at IS NULL OR meetings.status = '已定案')
+        ORDER BY members.id
+    """, (project_id,)).fetchall():
+        participants_by_meeting.setdefault(row["meeting_id"], []).append(row)
+
+    slots_by_meeting = {}
+    for row in db.execute("""
+        SELECT ms.meeting_id, ms.id, ms.starts_at, ms.ends_at
+        FROM meeting_slots ms JOIN meetings ON meetings.id = ms.meeting_id
+        WHERE meetings.project_id = ? AND meetings.deleted_at IS NULL
+    """, (project_id,)).fetchall():
+        slots_by_meeting.setdefault(row["meeting_id"], []).append(row)
+
+    responses_by_slot = {}
+    for row in db.execute("""
+        SELECT mr.slot_id, mr.member_id, mr.answer
+        FROM meeting_responses mr JOIN meeting_slots ms ON ms.id = mr.slot_id
+        JOIN meetings ON meetings.id = ms.meeting_id
+        WHERE meetings.project_id = ? AND meetings.deleted_at IS NULL
+    """, (project_id,)).fetchall():
+        responses_by_slot.setdefault(row["slot_id"], []).append(row)
+
     open_meetings = []
     finalized_meetings = []
     for meeting in meeting_rows:
-        participants = db.execute(
-            """
-            SELECT members.id, members.name
-            FROM meeting_participants
-            JOIN members ON members.id = meeting_participants.member_id
-            WHERE meeting_participants.meeting_id = ? AND (members.removed_at IS NULL OR ? = '已定案')
-            ORDER BY members.id
-            """,
-            (meeting["id"], meeting["status"]),
-        ).fetchall()
-        slots = db.execute(
-            """
-            SELECT id, starts_at, ends_at
-            FROM meeting_slots
-            WHERE meeting_id = ?
-            """,
-            (meeting["id"],),
-        ).fetchall()
-
+        participants = participants_by_meeting.get(meeting["id"], [])
+        participant_ids = {p["id"] for p in participants}
+        slots = slots_by_meeting.get(meeting["id"], [])
         slot_views = []
         for slot in slots:
-            response_rows = db.execute(
-                """
-                SELECT member_id, answer
-                FROM meeting_responses
-                WHERE slot_id = ?
-                """,
-                (slot["id"],),
-            ).fetchall()
-            answers = {row["member_id"]: row["answer"] for row in response_rows if row["member_id"] in {p["id"] for p in participants}}
+            response_rows = responses_by_slot.get(slot["id"], [])
+            answers = {row["member_id"]: row["answer"] for row in response_rows if row["member_id"] in participant_ids}
             response_details = [
                 {
                     "name": participant["name"],
